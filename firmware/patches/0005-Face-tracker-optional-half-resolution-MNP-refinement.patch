@@ -1,7 +1,7 @@
 From 5cbe6efdcd6a5bb330bfef83d7f526049363c7e0 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 18:35:03 +0800
-Subject: [PATCH 05/11] Face tracker: optional half-resolution MNP refinement
+Subject: [PATCH 05/12] Face tracker: optional half-resolution MNP refinement
  (mnp_half)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

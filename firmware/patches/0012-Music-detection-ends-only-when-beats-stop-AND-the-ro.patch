@@ -1,0 +1,85 @@
+From 37dbc5ff9e1d9dc8a8360203eeb6167568c45d12 Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 20:01:47 +0800
+Subject: [PATCH 12/12] Music detection: ends only when beats stop AND the room
+ gets quieter than the learned music level; shorter self-motion mute
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/hal/hal_ws_avatar.cpp              | 16 ++++++++++++----
+ .../main/stackchan/tracking/face_tracker.cpp     |  3 ++-
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index 3ec0dac..19ec4f9 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -86,6 +86,8 @@ struct BeatDetector {
+     uint32_t last_beat = 0, beats[16] = {0};
+     int nb        = 0;
+     bool music_on = false;
++    float lvl_s   = 0.0f;   // smoothed loudness (0..100)
++    float ref     = 0.0f;   // loudness of the music, learned from beats heard while the head was still
+     void feed(const int16_t* s, size_t n, uint32_t now)
+     {
+         double acc = 0;
+@@ -93,6 +95,8 @@ struct BeatDetector {
+         const float rms = std::sqrt(float(acc / std::max<size_t>(n, 1)));
+         const float db  = 20.0f * std::log10(rms + 1.0f);
+         const bool self_noise = static_cast<int32_t>(_self_motion_until.load() - now) > 0;
++        const float lvl       = std::clamp((db - 20.0f * std::log10(32768.0f) + 50.0f) * 2.0f, 0.0f, 100.0f);
++        lvl_s += (lvl - lvl_s) * 0.04f;  // ~1 s
+         const bool onset = !self_noise && db - avg_db > 4.0f && db > prev_db && rms > 250.0f && now - last_beat > 280;
+         _st_onset        = static_cast<uint8_t>(std::clamp((db - avg_db) * 8.0f, 0.0f, 100.0f));
+         avg_db += (db - avg_db) * 0.05f;
+@@ -100,6 +104,7 @@ struct BeatDetector {
+         if (onset) {
+             last_beat   = now;
+             beats[nb++ % 16] = now;
++            ref = ref <= 0.0f ? lvl_s : ref * 0.8f + lvl_s * 0.2f;
+             _st_beat_seq++;
+             _st_beat_ms = now;
+             // tempo: median of the last intervals that look like beats (50..200 bpm)
+@@ -120,10 +125,13 @@ struct BeatDetector {
+         int recent = 0;
+         for (int i = 0; i < std::min(nb, 16); ++i) recent += now - beats[i] < 6000;
+         if (!music_on && recent >= 6) music_on = true;
+-        // Off after 6 s without a beat, or 10 beats at slow tempos (the dance only listens in its pauses).
+-        const float bpm_now = _st_bpm.load();
++        // Off when beats have stopped AND the room got clearly quieter than the music was (the dance only
++        // hears beats in its still moments, so missing beats alone must not end it). 30 s without any beat ends
++        // it regardless.
++        const float bpm_now  = _st_bpm.load();
+         const uint32_t off_ms = std::max<uint32_t>(6000, bpm_now > 40.0f ? uint32_t(10 * 60000.0f / bpm_now) : 0);
+-        if (music_on && now - last_beat > off_ms) music_on = false;
++        const bool quieter    = ref > 0.0f && lvl_s < ref - 12.0f;
++        if (music_on && ((now - last_beat > off_ms && quieter) || now - last_beat > 30000)) music_on = false;
+         _st_music = music_on;
+     }
+ };
+@@ -1481,7 +1489,7 @@ void Hal::setMicListen(bool listen)
+ 
+ void Hal::markSelfMotion()
+ {
+-    _self_motion_until = millis() + 200;  // covers the servo settling after the last move
++    _self_motion_until = millis() + 120;  // covers the servo settling after the last move
+ }
+ 
+ void Hal::startUsbAvatarService(std::function<void(std::string_view)> onStartLog)
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index dcbca5d..d6afcdd 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -2206,7 +2206,8 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+     // Local change: dance, shared by tracking on and off. The chip/server can force it ("on" lasts until
+     // stopped or until no beat has been heard for 10 s); automatic dancing needs tracking (after a search).
+     const auto link         = GetHAL().getUsbAvatarStatus();
+-    const bool beats_recent = link.beat_ms != 0 && GetHAL().millis() - link.beat_ms < 10000;
++    // Music state (robust: ends only when beats stop and the room gets quieter), or a beat in the last 10 s.
++    const bool beats_recent = link.music || (link.beat_ms != 0 && GetHAL().millis() - link.beat_ms < 10000);
+     if (_dance_override.load() != -1 && !beats_recent) {
+         _dance_override.store(-1);
+     }
+-- 
+2.50.1 (Apple Git-155)
+
