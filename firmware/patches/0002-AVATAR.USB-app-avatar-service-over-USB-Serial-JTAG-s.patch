@@ -1,7 +1,7 @@
 From f2094b81a534581ac055e450da56561d0aa577a3 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Sun, 13 Dec 2026 19:00:00 +0800
-Subject: [PATCH 2/8] AVATAR.USB app (avatar service over USB-Serial-JTAG),
+Subject: [PATCH 2/9] AVATAR.USB app (avatar service over USB-Serial-JTAG),
  speaker playback (PcmPlay), WiFi power save off while streaming
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

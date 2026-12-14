@@ -1,0 +1,37 @@
+From 2ffae3890aadc9f8fce88636feb469a84fae8742 Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 19:34:15 +0800
+Subject: [PATCH 9/9] Dance: when the music is over and nobody is in view,
+ sweep right away
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/stackchan/tracking/face_tracker.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index 1f6f68e..d2e86e0 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -2518,7 +2518,17 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+         mclog::tagInfo(kTag, "DANCE start bpm={:.0f}", link.bpm);
+     } else if (!want_dance && _dancing) {
+         _dancing = false;
+-        mclog::tagInfo(kTag, "DANCE stop");
++        // Music is over and nobody is in view: search right away (sweep) instead of waiting for the next
++        // periodic sweep. If the music returns and the sweep finds nobody, the dance starts again.
++        const bool music_gone = !link.music;
++        if (music_gone && !face_fresh && !face_coast && !is_synth && tune.sweep_after_s > 0.0f) {
++            _sweep_idx        = 0;
++            _returned_neutral = false;
++            _vel_yaw = _vel_pitch = 0.0f;
++            mclog::tagInfo(kTag, "DANCE stop (music over) -> SWEEP");
++        } else {
++            mclog::tagInfo(kTag, "DANCE stop");
++        }
+     }
+ 
+     if (face_fresh && !_had_active_face) {
+-- 
+2.50.1 (Apple Git-155)
+
