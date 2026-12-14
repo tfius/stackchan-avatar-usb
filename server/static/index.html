@@ -31,6 +31,11 @@
   #view canvas#ov { position: absolute; inset: 0; pointer-events: none; }
   .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 6px; }
   .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  #tuning summary { cursor: pointer; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+  #tuning h3 { font-size: 11px; color: var(--muted); margin: 10px 0 4px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+  #tuning .t { display: grid; grid-template-columns: 1fr 74px; gap: 2px 8px; align-items: center; font-size: 12px; }
+  #tuning .t span { color: var(--text); } #tuning .t small { grid-column: 1 / -1; color: var(--muted); margin-top: -2px; }
+  #tuning input { width: 74px; font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
   #trackStats { font: 11px/1.5 ui-monospace, Menlo, monospace; color: var(--muted); margin-top: 8px; white-space: pre-wrap; }
   #view .hint { position: absolute; inset: 0; display: grid; place-items: center; color: #9aa; font-size: 13px; text-align: center; padding: 20px; }
   #view .cross { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px; border: 1px solid rgba(255,255,255,.5); border-radius: 50%; pointer-events: none; }
@@ -150,6 +155,9 @@
       <input id="lookahead" type="range" min="0" max="300" step="10" value="80" title="Aim where the face will be this far ahead">
       <div id="trackStats">no tracker data yet (open AVATAR.USB on the robot)</div>
     </div>
+    <div class="panel">
+      <details id="tuning"><summary>Tuning (live, robot)</summary><div id="tuneBody">no data yet</div></details>
+    </div>
     <div class="panel" id="hearPanel" hidden>
       <h2>Hearing <span id="hearInfo" style="float:right;text-transform:none;letter-spacing:0"></span></h2>
       <canvas id="hear" width="600" height="200" style="width:100%;height:100px;display:block"></canvas>
@@ -266,6 +274,7 @@ function applyTrack(t) {
   $("btnDance").hidden = !(t.music || t.dancing);  // works with tracking on or off
   $("btnDance").textContent = t.dancing ? "Stop dance" : `Dance${t.bpm ? " (" + t.bpm.toFixed(0) + " bpm)" : ""}`;
   $("btnDance").classList.toggle("active", !!t.dancing);
+  renderTuning(t.tune);
   if (t.tune && document.activeElement !== $("lookahead")) {
     $("lookahead").value = Math.round(t.tune.lookahead_s * 1000); $("laV").textContent = `${$("lookahead").value} ms`;
   }
@@ -278,6 +287,52 @@ function applyTrack(t) {
       (t.music !== undefined ? `\nmusic: ${t.music ? "yes, " + t.bpm.toFixed(0) + " bpm" : "no"}` : "") +
       (t.tune ? `\ncontroller: ${t.tune.ctrl ? "kalman" : "original"}` : "")
     : "tracking off";
+}
+
+// ---------------------------------------------------------------- live tuning panel
+const TUNE_GROUPS = [
+  ["Dance", ["dance", "dance_size", "dance_lead_ms"]],
+  ["Search", ["attend", "motion_thresh", "recall_after_s", "sweep_after_s", "sweep_every_s", "sweep_rate"]],
+  ["Face", ["eye_color", "eye_sat", "eye_leds", "lock_photo"]],
+  ["Controller", ["ctrl", "adapt_boost", "edge_coast_tau", "omega_yaw", "omega_pitch", "accel_yaw", "accel_pitch",
+                  "rate_yaw", "rate_pitch", "lead_gain", "lead_max_s", "lookahead_s", "cap_lag_ms",
+                  "fresh_timeout_s", "coast_end_s", "hold_end_s"]],
+  ["Kalman (ctrl = 1)", ["kf_q", "kf_r", "ff_gain", "damping", "vel_deadband", "coast_hold_s", "coast_tau", "edge_push", "lookahead_max"]],
+  ["Vision", ["mnp_half", "fast_path_min", "exp_level", "vision_core", "vision_prio", "yield_ms"]],
+];
+const TUNE_HELP = {
+  dance: "1 = dance on its own after a search found nobody (the chip always works)",
+  dance_size: "size of the dance moves", dance_lead_ms: "moves run this far ahead of the beat (servo lag)",
+  attend: "1 = glance toward motion", motion_thresh: "brightness change counted as motion (0-255)",
+  recall_after_s: "no face this long -> check remembered spots (0 = off)",
+  sweep_after_s: "then sweep the whole range (0 = off)", sweep_every_s: "repeat sweep interval", sweep_rate: "sweep speed, 0.1°/s",
+  eye_color: "1 = generative eye colours", eye_sat: "how colourful 0-1", eye_leds: "1 = body LEDs follow the eyes",
+  lock_photo: "1 = face photo on screen when zeroed in",
+  ctrl: "0 = original controller, 1 = Kalman", adapt_boost: ">1 = pursue harder when the face is far off centre",
+  mnp_half: "1 = refine faces on the 160x120 image (faster)", exp_level: "camera max exposure 0-3, -1 = default",
+};
+let tuneKeys = "";
+function renderTuning(tune) {
+  if (!tune) return;
+  const keys = Object.keys(tune).sort().join();
+  const body = $("tuneBody");
+  if (keys !== tuneKeys) {  // (re)build the form when the set of keys changes
+    tuneKeys = keys;
+    const known = new Set(TUNE_GROUPS.flatMap((g) => g[1]));
+    const groups = TUNE_GROUPS.map(([n, ks]) => [n, ks.filter((k) => k in tune)])
+      .concat([["Other", Object.keys(tune).filter((k) => !known.has(k))]]).filter(([, ks]) => ks.length);
+    body.innerHTML = groups.map(([n, ks]) => `<h3>${n}</h3><div class="t">` + ks.map((k) =>
+      `<span>${k}</span><input data-k="${k}" type="number" step="any">` +
+      (TUNE_HELP[k] ? `<small>${TUNE_HELP[k]}</small>` : "")).join("") + "</div>").join("");
+    body.querySelectorAll("input").forEach((inp) => inp.onchange = () => {
+      const v = Number(inp.value);
+      if (!Number.isFinite(v)) return;
+      send({ cmd: "track", tune: { [inp.dataset.k]: v } });
+    });
+  }
+  body.querySelectorAll("input").forEach((inp) => {
+    if (document.activeElement !== inp) inp.value = tune[inp.dataset.k];
+  });
 }
 
 function arrow(g, x0, y0, x1, y1, color, width = 2) {

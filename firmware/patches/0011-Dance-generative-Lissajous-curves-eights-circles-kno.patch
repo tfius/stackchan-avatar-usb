@@ -1,0 +1,283 @@
+From e9ef9dc5498eec147277a82363907ab8f85fcefb Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 19:52:15 +0800
+Subject: [PATCH 11/11] Dance: generative Lissajous curves (eights, circles,
+ knots) morphing at random times, squeezed time per beat, irregular listening
+ freezes; no beats from own servo noise
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/hal/hal.h                       |   1 +
+ firmware/main/hal/hal_ws_avatar.cpp           |  14 +-
+ .../main/stackchan/tracking/face_tracker.cpp  | 141 +++++++++++-------
+ .../main/stackchan/tracking/face_tracker.h    |  12 ++
+ 4 files changed, 115 insertions(+), 53 deletions(-)
+
+diff --git a/firmware/main/hal/hal.h b/firmware/main/hal/hal.h
+index 211cbdf..92466d2 100644
+--- a/firmware/main/hal/hal.h
++++ b/firmware/main/hal/hal.h
+@@ -271,6 +271,7 @@ public:
+     void startUsbAvatarService(std::function<void(std::string_view)> onStartLog);
+     UsbAvatarStatus_t getUsbAvatarStatus();
+     void setMicListen(bool listen);  // keep the microphone on for beat detection (no streaming needed)
++    void markSelfMotion();           // the head is moving: its servo noise must not count as music beats
+ 
+     /* ----------------------------------- IMU ---------------------------------- */
+     uitk::Signal<ImuMotionEvent> onImuMotionEvent;
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index 2ddc923..3ec0dac 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -52,6 +52,7 @@ static std::atomic_uint32_t _st_beat_seq{0}, _st_beat_ms{0};
+ static std::atomic<float> _st_bpm{0.0f};
+ static std::atomic_uint8_t _st_band[4] = {0, 0, 0, 0};
+ static std::atomic_uint8_t _st_onset{0};
++static std::atomic_uint32_t _self_motion_until{0};  // beats are ignored while the head moves (servo noise)
+ 
+ // Four-band loudness per 40 ms frame from one-pole low-passes (fs = 24 kHz): bass < 150 Hz, 150-600 Hz,
+ // 600-2500 Hz, > 2500 Hz. Each band is normalized by its own slowly decaying peak, so quiet music still moves.
+@@ -91,7 +92,8 @@ struct BeatDetector {
+         for (size_t i = 0; i < n; ++i) acc += double(s[i]) * s[i];
+         const float rms = std::sqrt(float(acc / std::max<size_t>(n, 1)));
+         const float db  = 20.0f * std::log10(rms + 1.0f);
+-        const bool onset = db - avg_db > 4.0f && db > prev_db && rms > 250.0f && now - last_beat > 280;
++        const bool self_noise = static_cast<int32_t>(_self_motion_until.load() - now) > 0;
++        const bool onset = !self_noise && db - avg_db > 4.0f && db > prev_db && rms > 250.0f && now - last_beat > 280;
+         _st_onset        = static_cast<uint8_t>(std::clamp((db - avg_db) * 8.0f, 0.0f, 100.0f));
+         avg_db += (db - avg_db) * 0.05f;
+         prev_db = db;
+@@ -118,7 +120,10 @@ struct BeatDetector {
+         int recent = 0;
+         for (int i = 0; i < std::min(nb, 16); ++i) recent += now - beats[i] < 6000;
+         if (!music_on && recent >= 6) music_on = true;
+-        if (music_on && now - last_beat > 6000) music_on = false;
++        // Off after 6 s without a beat, or 10 beats at slow tempos (the dance only listens in its pauses).
++        const float bpm_now = _st_bpm.load();
++        const uint32_t off_ms = std::max<uint32_t>(6000, bpm_now > 40.0f ? uint32_t(10 * 60000.0f / bpm_now) : 0);
++        if (music_on && now - last_beat > off_ms) music_on = false;
+         _st_music = music_on;
+     }
+ };
+@@ -1474,6 +1479,11 @@ void Hal::setMicListen(bool listen)
+     _listen_req = listen;
+ }
+ 
++void Hal::markSelfMotion()
++{
++    _self_motion_until = millis() + 200;  // covers the servo settling after the last move
++}
++
+ void Hal::startUsbAvatarService(std::function<void(std::string_view)> onStartLog)
+ {
+     // Local change: same avatar service, but over the USB cable and without WiFi.
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index 698a34b..dcbca5d 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -2211,68 +2211,95 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+         _dance_override.store(-1);
+     }
+     auto dance_motion = [&](auto& motion, float curYaw, float curPitch) {
+-        // Rhythmic dance. A beat clock runs at the detected tempo and is nudged toward each detected beat
+-        // (phase lock), so it keeps time through missed beats. Moves are smooth periodic curves of that clock,
+-        // evaluated ~90 ms ahead to cancel servo lag, and sent straight to the servos.
++        // Generative dance on curves. A beat clock runs at the detected tempo, phase-locked to detected beats.
++        // The head traces Lissajous loops (eights, circles, knots) timed to the beats; shapes morph into new
++        // random ones at irregular times, the figure slowly rotates, and time is "squeezed" within each beat
++        // (fast into the beat, lingering after) for a suave feel. Irregular short freezes let the mic listen.
+         constexpr float kTwoPi = 6.2831853f;
++        auto frand             = [](float lo, float hi) { return lo + (hi - lo) * (esp_random() % 10001) / 10000.0f; };
+         const float bpm        = link.bpm > 40.0f ? clampf(link.bpm, 60.0f, 180.0f) : 110.0f;
+         const float beat_s     = 60.0f / bpm;
+         _beat_phase += dt / beat_s;
+         if (link.beat_seq != _dance_beat_seen) {
+             _dance_beat_seen = link.beat_seq;
+-            // The beat happened ~60 ms ago (detection latency): the clock should read a whole beat + that.
+-            const float want = 0.06f / beat_s;
++            const float want = 0.06f / beat_s;  // the beat happened ~60 ms ago (detection latency)
+             float err        = (_beat_phase - std::floor(_beat_phase)) - want;
+-            err -= std::round(err);    // wrap to -0.5..0.5 beats
+-            _beat_phase -= 0.35f * err;  // soft correction: follows the music without jerks
+-        }
+-        // New move every 8 beats, crossfaded over one beat. Tempo picks the style.
+-        const int bar8 = static_cast<int>(std::floor(_beat_phase / 8.0f));
+-        if (bar8 != _dance_bar) {
+-            _dance_bar          = bar8;
+-            _dance_prev_pattern = _dance_pattern;
+-            static constexpr int kSlow[] = {1, 3}, kFast[] = {0, 2, 0};
+-            int next = bpm < 95.0f ? kSlow[esp_random() % 2] : bpm >= 130.0f ? kFast[esp_random() % 3]
+-                                                                             : static_cast<int>(esp_random() % 4);
+-            if (next == _dance_pattern) {
+-                next = (next + 1) % 4;
++            err -= std::round(err);
++            _beat_phase -= 0.35f * err;  // soft phase lock
++            _motion_phase -= 0.35f * err;
++            if (link.onset > 60) {
++                _dance_accent = 1.0f;  // strong hit in the music: a quick dip
+             }
+-            _dance_pattern = next;
+-            _pattern_switch = _beat_phase;
+         }
+-        const float ph   = _beat_phase + tune.dance_lead_ms * 0.001f / beat_s;  // servo-lag lead
++        // Irregular listening freezes: 1-2 beats, every 5-9 beats.
++        if (_hold_until <= 0.0f) {
++            _next_hold = _beat_phase + 5.0f + static_cast<float>(esp_random() % 5);
++            _hold_until = 0.01f;
++        }
++        if (_beat_phase >= _next_hold && _beat_phase > _hold_until) {
++            _hold_until = std::floor(_beat_phase) + 1.0f + static_cast<float>(esp_random() % 2);
++            _next_hold  = _hold_until + 5.0f + static_cast<float>(esp_random() % 5);
++        }
++        const bool hold = _beat_phase < _hold_until;
++        if (!hold) {
++            _motion_phase += dt / beat_s;
++        }
++        // Shapes: (a, b, phase, loop beats). New one at random times, morphing over 2-4 beats.
++        auto random_shape = [&](DanceShape& sh) {
++            static constexpr float kShapes[][4] = {
++                {1, 2, 0.0f, 2},       // figure eight
++                {2, 1, 0.0f, 2},       // sideways eight
++                {1, 1, 1.5708f, 2},    // circle
++                {1, 1, 0.0f, 2},       // diagonal sway
++                {3, 2, 0.0f, 4},       // 3:2 knot
++                {1, 2, 0.0f, 4},       // slow, wide eight
++            };
++            const auto& k = kShapes[esp_random() % 6];
++            sh.a = k[0], sh.b = k[1], sh.phi = k[2], sh.loop = k[3];
++            sh.ay  = frand(55.0f, 90.0f);
++            sh.ap  = frand(25.0f, 50.0f);
++            sh.rot = frand(-0.5f, 0.5f);
++        };
++        if (!_shape_init) {
++            random_shape(_shape_cur);
++            random_shape(_shape_next);
++            _shape_init   = true;
++            _morph_start  = _motion_phase;
++            _morph_len    = 2.0f;
++            _next_change  = _motion_phase + 4.0f;
++        }
++        if (_motion_phase >= _next_change) {
++            _shape_cur   = _shape_next;
++            random_shape(_shape_next);
++            _morph_start = _motion_phase;
++            _morph_len   = 2.0f + static_cast<float>(esp_random() % 3);
++            _next_change = _motion_phase + _morph_len + 3.0f + static_cast<float>(esp_random() % 8);
++        }
++        float w = clampf((_motion_phase - _morph_start) / _morph_len, 0.0f, 1.0f);
++        w       = w * w * (3.0f - 2.0f * w);  // smoothstep morph
++        // Squeeze: warp time inside each beat (fast into the beat, linger after); its strength breathes.
++        const float u       = _motion_phase + tune.dance_lead_ms * 0.001f / beat_s;  // servo-lag lead
++        const float squeeze = 0.35f + 0.3f * std::sin(_motion_phase * 0.11f);
++        const float fu      = u - std::floor(u);
++        const float uw      = std::floor(u) + fu + squeeze * std::sin(kTwoPi * fu) / kTwoPi;
++        const float spin    = 0.25f * std::sin(_motion_phase * 0.07f);  // slow rotation of the whole figure
++        auto point = [&](const DanceShape& sh, float& x, float& y) {
++            const float th = kTwoPi * uw / sh.loop;
++            // Faster-looping axes get smaller, so the speed stays near 100 deg/s whatever the shape.
++            const float px = sh.ay / sh.a * std::sin(sh.a * th + sh.phi);
++            const float py = sh.ap / std::max(1.0f, sh.b * 0.75f) * std::sin(sh.b * th);
++            const float r  = sh.rot + spin;
++            x              = px * std::cos(r) - py * std::sin(r) * 0.6f;
++            y              = px * std::sin(r) * 0.4f + py * std::cos(r);
++        };
++        float x0, y0, x1, y1;
++        point(_shape_cur, x0, y0);
++        point(_shape_next, x1, y1);
+         const float loud = std::min(1.0f, 0.6f + 0.2f * link.mic_level / 100.0f + 0.2f * link.bands[0] / 100.0f) *
+                            tune.dance_size;
+-        // Amplitudes the servos can actually follow at this tempo (peak speed ~150 deg/s).
+-        // Small moves: they stay crisp on the beat (less to accelerate, less lag) and easy on the power.
+-        const float a_b = 50.0f * loud;  // nod depth, 0.1 deg (every beat)
+-        const float a_s = 80.0f * loud;  // sway to each side
+-        const float a_c = 70.0f * loud;  // circle radius
+-        auto offsets = [&](int pattern, float& dy, float& dp) {
+-            const float bob = -a_b * (0.5f + 0.5f * std::cos(kTwoPi * ph));  // nod down on every beat
+-            switch (pattern) {
+-                case 0:  // bob
+-                    dy = 0.0f, dp = bob;
+-                    break;
+-                case 1:  // sway: one side on each beat
+-                    dy = a_s * std::cos(kTwoPi * ph / 2.0f), dp = 0.3f * bob;
+-                    break;
+-                case 2:  // slow sway (one side per 2 beats) + bob on every beat
+-                    dy = a_s * std::cos(kTwoPi * ph / 4.0f), dp = bob;
+-                    break;
+-                default:  // circle, one turn per bar
+-                    dy = a_c * std::cos(kTwoPi * ph / 4.0f), dp = 0.5f * a_c * std::sin(kTwoPi * ph / 4.0f);
+-                    break;
+-            }
+-        };
+-        float dy = 0, dp = 0, oy = 0, op = 0;
+-        offsets(_dance_pattern, dy, dp);
+-        const float w = clampf(_beat_phase - _pattern_switch, 0.0f, 1.0f);
+-        if (w < 1.0f) {
+-            offsets(_dance_prev_pattern, oy, op);
+-            dy = oy + (dy - oy) * w;
+-            dp = op + (dp - op) * w;
+-        }
++        _dance_accent *= std::exp(-dt / 0.12f);
++        const float dy = (x0 + (x1 - x0) * w) * loud;
++        const float dp = (y0 + (y1 - y0) * w) * loud - 30.0f * _dance_accent;
+         const float ty = clampf(dy, kYawMin, kYawMax);
+         const float tp = clampf(kNeutralPitch + 40.0f + dp, kPitchMin, kPitchMax);
+         // Ease in from wherever the head was (0.6 s), then follow the curve directly.
+@@ -2286,6 +2313,9 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+         (void)curYaw;
+         (void)curPitch;
+         _cur_gx             = clampf(_vel_yaw / 600.0f, -1.0f, 1.0f);  // eyes lead the move
++        if (std::fabs(_vel_yaw) + std::fabs(_vel_pitch) > 20.0f) {
++            GetHAL().markSelfMotion();
++        }
+         const int out_yaw   = static_cast<int>(std::lround(_cmd_yaw));
+         const int out_pitch = static_cast<int>(std::lround(_cmd_pitch));
+         if (out_yaw != _last_sent_yaw || out_pitch != _last_sent_pitch) {
+@@ -2305,6 +2335,12 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+                 _dancing         = true;
+                 _dance_beats     = 0;
+                 _dance_entry = 0.0f;  // ease in, and start the beat clock on the last detected beat
++        _shape_init  = false;
++        _hold_until  = 0.0f;
++        _motion_phase = 0.0f;
++                _shape_init  = false;
++                _hold_until  = 0.0f;
++                _motion_phase = 0.0f;
+                 _dance_bar   = -1;
+                 _beat_phase  = link.beat_ms ? static_cast<float>(GetHAL().millis() - link.beat_ms) * 0.001f *
+                                                  (link.bpm > 40.0f ? link.bpm : 110.0f) / 60.0f
+@@ -3199,6 +3235,9 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+     } else if (_recall_idx >= 0) {
+         phase = 9;                  // RECALL face spots (local change)
+     }
++    if (std::fabs(_vel_yaw) + std::fabs(_vel_pitch) > 20.0f) {
++        GetHAL().markSelfMotion();  // tracking/sweeps move the head too: no fake beats from their servo noise
++    }
+     emit_telemetry(face_fresh, face_fresh ? snap.filt_x : 0.0f, face_fresh ? snap.filt_y : 0.0f, yaw_deg_out,
+                    pitch_deg_out);
+     publish_ctrl(yaw_deg_out, pitch_deg_out, phase);
+diff --git a/firmware/main/stackchan/tracking/face_tracker.h b/firmware/main/stackchan/tracking/face_tracker.h
+index b4cedaa..82c6774 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.h
++++ b/firmware/main/stackchan/tracking/face_tracker.h
+@@ -387,6 +387,18 @@ private:
+     int _dance_prev_pattern = 0;
+     int _dance_bar         = -1;
+     float _beat_phase      = 0.0f;  // beat clock (beats), phase-locked to detected beats
++    float _motion_phase    = 0.0f;  // drives the moves; pauses during the listening pose
++    struct DanceShape {
++        float a = 1, b = 2, phi = 0, loop = 2, ay = 70, ap = 35, rot = 0;
++    };
++    DanceShape _shape_cur, _shape_next;
++    bool _shape_init      = false;
++    float _morph_start    = 0.0f;
++    float _morph_len      = 2.0f;
++    float _next_change    = 0.0f;
++    float _next_hold      = 0.0f;
++    float _hold_until     = 0.0f;
++    float _dance_accent   = 0.0f;
+     float _pattern_switch  = 0.0f;
+     float _dance_entry     = 0.0f;
+     uint32_t _dance_beat_seen = 0;
+-- 
+2.50.1 (Apple Git-155)
+

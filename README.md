@@ -42,8 +42,10 @@ your Mac. No cloud, no app, no WiFi needed.
      reboots, frequent and recent spots first).
   3. *Sweep* — a slow scan over the whole ±115° yaw range at three heights, repeated every 5 minutes.
 - **Dancing to music** — the microphone listens for beats on the robot. When nobody was found and music plays,
-  it dances. The robot splits what it hears into bass, low-mid, mid and high, and everything follows the music:
-  move style by tempo (slow songs sway and circle, fast ones bob and look around), size by loudness and bass,
+  it dances. The head traces generative curves locked to a beat clock (figure-eights, circles, knots that morph
+  into new random shapes at irregular times, with time "squeezed" into each beat for a suave feel, and short
+  freezes in which it listens — so its own servo noise never counts as music). The robot also splits what it
+  hears into bass, low-mid, mid and high: size follows loudness and bass,
   eyes that grow with the volume, pulse and dip on the beat, drift in colour with the tempo and jump every bar,
   winks every 8th beat, a mouth that sings with the bass and pops on sharp beats, matching LEDs and a little
   equalizer on screen. A **♪ dance** chip pops up whenever music is heard (tracking on or off) — tap to dance
@@ -54,7 +56,7 @@ your Mac. No cloud, no app, no WiFi needed.
 - Browser UI: live video with the face box, landmarks and motion vectors drawn on top, head pad and sliders,
   click-to-look, mic monitor, text-to-speech, tracking toggle and look-ahead, live tracker statistics.
 - REST API, MJPEG stream, WAV recording and server-sent events for scripts and local AI models.
-- Live tuning of the tracker (controller gains, camera exposure, eye colours, search, dance …) without reflashing.
+- Live tuning of every robot setting from the page's **Tuning** panel (or `ctl.py track tune`), no reflashing.
 - The video overlay also shows remembered face spots (purple), motion (orange), the phase (searching, locked,
   checking known spots, looking at motion, sweeping, dancing) and the detected music tempo.
 
