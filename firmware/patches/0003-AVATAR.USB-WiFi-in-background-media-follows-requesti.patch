@@ -1,0 +1,132 @@
+From 139c72231d02d91c5f2be4a60185d20080677bb3 Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Sun, 13 Dec 2026 19:22:47 +0800
+Subject: [PATCH 3/5] AVATAR.USB: WiFi in background, media follows requesting
+ link, StreamConfig (fps/quality)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/hal/hal_ws_avatar.cpp | 38 +++++++++++++++++++++++------
+ 1 file changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index 1a959ec..0790587 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <esp_wifi.h>
+ #include <driver/usb_serial_jtag.h>
++#include <wifi_manager.h>
+ #include <deque>
+ #include <condition_variable>
+ #include "utils/local_network/avatar_socket.h"
+@@ -86,6 +87,7 @@ public:
+         AppLanAddress     = 0x1B,
+         Pcm               = 0x1C,  // local change: raw int16 LE mono mic audio, robot -> server
+         PcmPlay           = 0x1D,  // local change: raw int16 LE mono audio to play, server -> robot
++        StreamConfig      = 0x1E,  // local change: [frame interval ms: u16 BE][jpeg quality: u8]
+     };
+ 
+     enum class Channel : uint8_t {
+@@ -108,10 +110,11 @@ public:
+     void init()
+     {
+         if (_usb_mode) {
+-            _local_client = std::make_unique<local_network::AvatarClient>(
+-                GetHAL().getFactoryMacString(), []() { return std::string(); }, [](uint32_t, std::vector<uint8_t>) {});
++            // USB first; WiFi comes up in the background so the browser can switch links.
+             startUsbLink();
+-            return;
++            _frame_interval_ms = 66;
++            _jpeg_quality      = 30;
++            if (!WifiManager::GetInstance().IsConnected()) Board::GetInstance().StartNetwork();
+         }
+ 
+         // Local change: modem sleep delays inbound packets (and TCP ACKs) by beacon
+@@ -206,7 +209,7 @@ public:
+             GetHAL().onWsLog.emit(CommonLogLevel::Error, "Heartbeat Timeout");
+             _last_heartbeat_time = GetHAL().millis();
+         }
+-        if (_is_streaming && GetHAL().millis() - _last_capture_time >= (_is_video_mode ? 700 : 350)) {
++        if (_is_streaming && GetHAL().millis() - _last_capture_time >= (_is_video_mode ? 700u : _frame_interval_ms)) {
+             captureAndSendFrame();
+             _last_capture_time = GetHAL().millis();
+         }
+@@ -258,6 +261,7 @@ public:
+                 // }
+                 case DataType::StartCameraStream: {
+                     ESP_LOGI(_tag.c_str(), "Start Camera Stream");
++                    _camera_channel = msg.channel;
+                     setStreamingEnabled(true);
+                     sendText(msg.channel, "camera stream started");
+                     break;
+@@ -418,6 +422,15 @@ public:
+                     }
+                     break;
+                 }
++                case DataType::StreamConfig: {
++                    if (msg.data.size() >= 8) {
++                        const int interval = (int(msg.data[5]) << 8) | int(msg.data[6]);
++                        _frame_interval_ms = std::clamp(interval, 30, 2000);
++                        _jpeg_quality      = std::clamp(int(msg.data[7]), 5, 90);
++                        ESP_LOGI(_tag.c_str(), "Stream config: %d ms, quality %d", _frame_interval_ms, _jpeg_quality);
++                    }
++                    break;
++                }
+                 case DataType::PcmPlay: {
+                     // Protocol: [Type(1)] [Length(4)] [int16 LE mono PCM at AUDIO_OUTPUT_SAMPLE_RATE]
+                     if (msg.data.size() > 5) {
+@@ -460,7 +473,7 @@ public:
+ 
+     bool isConnected()
+     {
+-        if (_usb_mode) return usbHostAlive();
++        if (_usb_mode && usbHostAlive()) return true;
+         return (_local_client && _local_client->isConnected()) || _remote_connected;
+     }
+ 
+@@ -496,13 +509,19 @@ public:
+             // Keep LAN JPEG inside the uint16 payload limit. Sending an
+             // oversized frame to remote while LAN is active would be ignored
+             // by the App's LAN-priority media listener.
+-            for (const int quality : {20, 10, 5}) {
++            for (const int quality : {_jpeg_quality, std::max(5, _jpeg_quality / 2), 5}) {
+                 uint8_t* jpeg_data   = nullptr;
+                 size_t jpeg_len      = 0;
+                 const bool encoded   = image_to_jpeg((uint8_t*)frameData, frameSize, width, height,
+                                                      (v4l2_pix_fmt_t)format, quality, &jpeg_data, &jpeg_len);
+                 const bool too_large = _local_client->isConnected() && jpeg_len > local_network::MaxPayloadSize;
+-                if (encoded && jpeg_data && !too_large) sendPacket(DataType::Jpeg, jpeg_data, jpeg_len);
++                if (encoded && jpeg_data && !too_large) {
++                    if (_usb_mode) {
++                        sendPacket(_camera_channel, DataType::Jpeg, jpeg_data, jpeg_len);
++                    } else {
++                        sendPacket(DataType::Jpeg, jpeg_data, jpeg_len);
++                    }
++                }
+                 free(jpeg_data);
+                 if (!encoded || !too_large) break;
+                 if (quality == 5) ESP_LOGW(_tag.c_str(), "Skipping oversized LAN JPEG");
+@@ -769,6 +788,9 @@ private:
+     size_t _queued_bytes = 0;
+     std::mutex _send_mutex;
+     const bool _usb_mode;
++    Channel _camera_channel      = Channel::Usb;
++    uint32_t _frame_interval_ms  = 350;
++    int _jpeg_quality            = 20;
+     TaskHandle_t _usb_task                = nullptr;
+     SemaphoreHandle_t _usb_stopped        = xSemaphoreCreateBinary();
+     std::atomic_bool _usb_running{false};
+@@ -804,7 +826,7 @@ private:
+                     bool first_attempt    = true;
+                     uint32_t last_attempt = 0;
+                     while (!service->_stopping) {
+-                        if (!service->_remote_connected &&
++                        if (!service->_remote_connected && WifiManager::GetInstance().IsConnected() &&
+                             (first_attempt || GetHAL().millis() - last_attempt >= 5000)) {
+                             first_attempt = false;
+                             service->connect();
+-- 
+2.50.1 (Apple Git-155)
+

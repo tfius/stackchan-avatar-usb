@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+server/server.log
+server/.server.pid
+firmware/StackChan/
+stackchan-backup-*.bin
+calib_lag_samples.json
+track_sim_*.png
+.DS_Store

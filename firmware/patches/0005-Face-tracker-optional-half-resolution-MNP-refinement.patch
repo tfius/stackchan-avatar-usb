@@ -1,0 +1,144 @@
+From 5cbe6efdcd6a5bb330bfef83d7f526049363c7e0 Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 18:35:03 +0800
+Subject: [PATCH 5/5] Face tracker: optional half-resolution MNP refinement
+ (mnp_half)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/hal/hal_ws_avatar.cpp           |  5 +-
+ .../main/stackchan/tracking/face_tracker.cpp  | 61 +++++++++++++++++++
+ .../main/stackchan/tracking/face_tracker.h    |  1 +
+ 3 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index 3b66d72..9a44726 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -668,6 +668,7 @@ public:
+             setf("adapt_boost", t.adapt_boost);
+             setf("edge_coast_tau", t.edge_coast_tau);
+             seti("eye_color", t.eye_color);
++            seti("mnp_half", t.mnp_half);
+             setf("eye_sat", t.eye_sat);
+             seti("eye_leds", t.eye_leds);
+             setf("kf_q", t.kf_q);
+@@ -732,7 +733,7 @@ public:
+             "\"coast_end_s\":%.2f,\"hold_end_s\":%.2f,\"vision_prio\":%d,\"vision_core\":%d,\"yield_ms\":%d,"
+             "\"ctrl\":%d,\"kf_q\":%.0f,\"kf_r\":%.1f,\"ff_gain\":%.2f,\"damping\":%.2f,\"coast_hold_s\":%.2f,"
+             "\"coast_tau\":%.2f,\"edge_push\":%.0f,\"exp_level\":%d,\"cap_lag_ms\":%.0f,\"vel_deadband\":%.0f,"
+-            "\"adapt_boost\":%.2f,\"edge_coast_tau\":%.2f,\"eye_color\":%d,\"eye_sat\":%.2f,\"eye_leds\":%d}}",
++            "\"adapt_boost\":%.2f,\"edge_coast_tau\":%.2f,\"eye_color\":%d,\"eye_sat\":%.2f,\"eye_leds\":%d,\"mnp_half\":%d}}",
+             t.enabled ? 1 : 0, t.fps, t.infer_ms, t.cap_ms, t.loop_ms, t.fast_pct, (unsigned)t.lost_count,
+             t.loop_50hz_hz, t.ctrl_max_dt_ms, cpu0, cpu1, trk, main_task, t.st_luma, t.st_conv, t.st_msr, t.st_mnp,
+             t.cam_ms, _cpu_top, _v_ms[0], _v_ms[1], _v_ms[2], _v_kb,
+@@ -741,7 +742,7 @@ public:
+             tn.lead_max_s, tn.lookahead_s, tn.lookahead_max, tn.fast_path_min, tn.fresh_timeout_s, tn.coast_end_s,
+             tn.hold_end_s, tn.vision_prio, tn.vision_core, tn.yield_ms, tn.ctrl, tn.kf_q, tn.kf_r, tn.ff_gain,
+             tn.damping, tn.coast_hold_s, tn.coast_tau, tn.edge_push, tn.exp_level, tn.cap_lag_ms, tn.vel_deadband,
+-            tn.adapt_boost, tn.edge_coast_tau, tn.eye_color, tn.eye_sat, tn.eye_leds);
++            tn.adapt_boost, tn.edge_coast_tau, tn.eye_color, tn.eye_sat, tn.eye_leds, tn.mnp_half);
+         sendPacket(_camera_channel, DataType::FaceTrack, (const uint8_t*)buf, std::min<size_t>(n, sizeof(buf)));
+     }
+ 
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index 744bf7b..d145de9 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -578,6 +578,51 @@ bool runMnpOnCandidates(human_face_detect::MNP& mnpDet, dl::image::img_t& fullIm
+     return true;
+ }
+ 
++// Local change: same as runMnpOnCandidates, but on the 160x120 MSR image (already converted): candidates are
++// halved going in and results doubled coming out, so callers keep working in 320x240 coordinates.
++bool runMnpOnCandidatesHalf(human_face_detect::MNP& mnpDet, dl::image::img_t& detImg,
++                            std::list<dl::detect::result_t>& candidates, bool hasPrevFace, float predNormX,
++                            float predNormY, float prevArea, float minScore, uint16_t& outMnpCnt, float& outMnpMax,
++                            dl::detect::result_t& outFace, float& outCx, float& outCy, float& outArea)
++{
++    if (candidates.empty()) {
++        return false;
++    }
++    for (auto& c : candidates) {
++        if (c.box.size() < 4) {
++            continue;
++        }
++        c.box[0] = std::clamp(c.box[0] / 2, 0, kDetWidth - 1);
++        c.box[1] = std::clamp(c.box[1] / 2, 0, kDetHeight - 1);
++        c.box[2] = std::clamp(c.box[2] / 2, 0, kDetWidth - 1);
++        c.box[3] = std::clamp(c.box[3] / 2, 0, kDetHeight - 1);
++    }
++    auto& results = mnpDet.run(detImg, candidates);
++    for (auto& r : results) {
++        for (auto& v : r.box) {
++            v *= 2;
++        }
++        for (auto& k : r.keypoint) {
++            k *= 2;
++        }
++    }
++    const dl::detect::result_t* fp = nullptr;
++    selectBestFace(results, hasPrevFace, predNormX, predNormY, prevArea, outMnpCnt, outMnpMax, fp, outCx, outCy,
++                   outArea);
++    if (!fp || fp->score < minScore || fp->box.size() < 4) {
++        return false;
++    }
++    const int fx1 = std::max(0, std::min(kFullWidth - 1, fp->box[0]));
++    const int fy1 = std::max(0, std::min(kFullHeight - 1, fp->box[1]));
++    const int fx2 = std::max(0, std::min(kFullWidth - 1, fp->box[2]));
++    const int fy2 = std::max(0, std::min(kFullHeight - 1, fp->box[3]));
++    if (fx2 <= fx1 || fy2 <= fy1) {
++        return false;
++    }
++    outFace = *fp;
++    return true;
++}
++
+ inline void stepPursuitAxis(float target, float& cmd, float& vel, float omega, float damping, float maxAccel,
+                             float maxRate, float minPos, float maxPos, float curAnimated, float dt)
+ {
+@@ -1535,6 +1580,16 @@ void FaceTracker::visionTaskLoop()
+                 makeClippedCandidate(pred_cx, pred_cy, half_sz, half_sz, kFullWidth, kFullHeight));
+ 
+             if (timed(st_us[3], [&] {
++                    if (tune.mnp_half) {
++                        if (!has_det_rgb) {
++                            has_det_rgb = convertFrameToRgb888(raw_buf, frame_len, frame_w, frame_h, frame_fmt,
++                                                               rgb_buf, y_lut);
++                        }
++                        return has_det_rgb &&
++                               runMnpOnCandidatesHalf(*mnp_det, det_img, mnp_candidates, has_prev_face, pred_norm_x,
++                                                      pred_norm_y, prev_face_area, tune.fast_path_min, mnp_cnt,
++                                                      mnp_max, best_face_copy, best_cx, best_cy, best_area);
++                    }
+                     return runMnpOnCandidates(*mnp_det, full_img, raw_buf, frame_len, frame_w, frame_h, frame_fmt,
+                                               full_buf, y_lut, mnp_candidates, has_prev_face, pred_norm_x,
+                                               pred_norm_y, prev_face_area, tune.fast_path_min, mnp_cnt, mnp_max,
+@@ -1607,6 +1662,12 @@ void FaceTracker::visionTaskLoop()
+                 }
+ 
+                 if (timed(st_us[3], [&] {
++                        if (tune.mnp_half) {  // det image is already converted for MSR here
++                            return runMnpOnCandidatesHalf(*mnp_det, det_img, mnp_candidates, has_prev_face,
++                                                          pred_norm_x, pred_norm_y, prev_face_area, kMnpScoreThresh,
++                                                          mnp_cnt, mnp_max, best_face_copy, best_cx, best_cy,
++                                                          best_area);
++                        }
+                         return runMnpOnCandidates(*mnp_det, full_img, raw_buf, frame_len, frame_w, frame_h,
+                                                   frame_fmt, full_buf, y_lut, mnp_candidates, has_prev_face,
+                                                   pred_norm_x, pred_norm_y, prev_face_area, kMnpScoreThresh,
+diff --git a/firmware/main/stackchan/tracking/face_tracker.h b/firmware/main/stackchan/tracking/face_tracker.h
+index 811c191..1d71eb8 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.h
++++ b/firmware/main/stackchan/tracking/face_tracker.h
+@@ -73,6 +73,7 @@ public:
+         float hold_end_s      = 1.00f;
+         // Defaults are the original gaze controller; the Kalman mode (ctrl=1) is experimental.
+         int ctrl              = 0;        // 0 = original gaze controller, 1 = Kalman + velocity feed-forward
++        int mnp_half          = 0;        // 1 = refine (MNP) on the 160x120 image instead of 320x240 crops
+         int eye_color         = 1;        // 0 = white eyes, 1 = generative colours per tracking state
+         float eye_sat         = 1.0f;     // how colourful (0..1)
+         int eye_leds          = 1;        // mirror eye colour on the body LEDs
+-- 
+2.50.1 (Apple Git-155)
+

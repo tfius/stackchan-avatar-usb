@@ -1,0 +1,8 @@
+# Control server (server/)
+aiohttp>=3.9
+pyserial>=3.5
+# Tools (tools/)
+bleak>=0.22        # ble_config.py / setwifi.py: WiFi + server URL over BLE
+esptool>=4.7       # backup.sh / fw_info.py (flash.sh uses ESP-IDF's esptool)
+# Optional: tools/track_sim.py --plot
+# matplotlib

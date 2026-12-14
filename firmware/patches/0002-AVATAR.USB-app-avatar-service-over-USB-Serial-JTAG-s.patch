@@ -1,0 +1,478 @@
+From f2094b81a534581ac055e450da56561d0aa577a3 Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Sun, 13 Dec 2026 19:00:00 +0800
+Subject: [PATCH 2/5] AVATAR.USB app (avatar service over USB-Serial-JTAG),
+ speaker playback (PcmPlay), WiFi power save off while streaming
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/apps/app_avatar/app_avatar.cpp  |  20 +-
+ firmware/main/apps/app_avatar/app_avatar.h    |   3 +-
+ firmware/main/hal/hal.h                       |   1 +
+ firmware/main/hal/hal_ws_avatar.cpp           | 247 +++++++++++++++++-
+ .../hal/utils/local_network/avatar_socket.h   |   2 +-
+ firmware/main/main.cpp                        |   2 +
+ 6 files changed, 263 insertions(+), 12 deletions(-)
+
+diff --git a/firmware/main/apps/app_avatar/app_avatar.cpp b/firmware/main/apps/app_avatar/app_avatar.cpp
+index 659b11d..5c9cd2f 100644
+--- a/firmware/main/apps/app_avatar/app_avatar.cpp
++++ b/firmware/main/apps/app_avatar/app_avatar.cpp
+@@ -42,16 +42,17 @@ static bool contains_word(const std::string& text, const std::unordered_set<std:
+     return false;
+ }
+ 
+-AppAvatar::AppAvatar()
++AppAvatar::AppAvatar(bool usb) : _usb(usb)
+ {
+     // 配置 App 名
+-    setAppInfo().name = "AVATAR";
++    setAppInfo().name = usb ? "AVATAR.USB" : "AVATAR";
+     // 配置 App 图标
+     static auto icon  = assets::get_image("icon_sentinel.bin");
+     setAppInfo().icon = (void*)&icon;
+     // 配置 App 主题颜色
+-    static uint32_t theme_color = 0xFF6699;
+-    setAppInfo().userData       = (void*)&theme_color;
++    static uint32_t theme_color     = 0xFF6699;
++    static uint32_t usb_theme_color = 0x66B2FF;
++    setAppInfo().userData           = usb ? (void*)&usb_theme_color : (void*)&theme_color;
+ }
+ 
+ // App 被安装时会被调用
+@@ -72,10 +73,15 @@ void AppAvatar::onOpen()
+     }
+ 
+     // Start avatar service
+-    GetHAL().startWebSocketAvatarService([&](std::string_view msg) {
++    auto on_start_log = [&](std::string_view msg) {
+         LvglLockGuard lock;
+         loading_page->setMessage(msg);
+-    });
++    };
++    if (_usb) {
++        GetHAL().startUsbAvatarService(on_start_log);
++    } else {
++        GetHAL().startWebSocketAvatarService(on_start_log);
++    }
+     // GetHAL().startBleServer();
+ 
+     LvglLockGuard lock;
+@@ -285,7 +291,7 @@ void AppAvatar::onClose()
+         view::destroy_status_bar();
+     }
+ 
+-    GetHAL().requestWarmReboot(1);
++    GetHAL().requestWarmReboot(_usb ? 7 : 1);
+ }
+ 
+ void AppAvatar::check_auto_angle_sync_mode()
+diff --git a/firmware/main/apps/app_avatar/app_avatar.h b/firmware/main/apps/app_avatar/app_avatar.h
+index 6826663..9e24a08 100644
+--- a/firmware/main/apps/app_avatar/app_avatar.h
++++ b/firmware/main/apps/app_avatar/app_avatar.h
+@@ -17,7 +17,7 @@
+  */
+ class AppAvatar : public mooncake::AppAbility {
+ public:
+-    AppAvatar();
++    explicit AppAvatar(bool usb = false);
+ 
+     // 重写生命周期回调
+     void onCreate() override;
+@@ -27,6 +27,7 @@ public:
+ 
+ private:
+     std::mutex _mutex;
++    const bool _usb;  // local change: AVATAR.USB streams over the USB cable instead of WiFi
+ 
+     struct BleHandlerData_t {
+         bool update_flag = false;
+diff --git a/firmware/main/hal/hal.h b/firmware/main/hal/hal.h
+index 529c456..88f42cd 100644
+--- a/firmware/main/hal/hal.h
++++ b/firmware/main/hal/hal.h
+@@ -252,6 +252,7 @@ public:
+     uitk::Signal<CommonLogLevel, std::string_view> onWsLog;
+ 
+     void startWebSocketAvatarService(std::function<void(std::string_view)> onStartLog);
++    void startUsbAvatarService(std::function<void(std::string_view)> onStartLog);
+ 
+     /* ----------------------------------- IMU ---------------------------------- */
+     uitk::Signal<ImuMotionEvent> onImuMotionEvent;
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index b20f33d..1a959ec 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -12,6 +12,10 @@
+ #include <audio/audio_codec.h>
+ #include <hal/board/config.h>
+ #include <algorithm>
++#include <esp_wifi.h>
++#include <driver/usb_serial_jtag.h>
++#include <deque>
++#include <condition_variable>
+ #include "utils/local_network/avatar_socket.h"
+ #include <esp_log.h>
+ #include <jpg/image_to_jpeg.h>
+@@ -44,6 +48,12 @@ public:
+         _stopping = true;
+         stopAudioStream();
+         vSemaphoreDelete(_audio_stopped);
++        stopPlayback();
++        if (_usb_mode) {
++            stopUsbLink();
++        } else {
++            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
++        }
+         if (_call_response_connection >= 0) GetHAL().onWsCallResponse.disconnect(_call_response_connection);
+         if (_call_end_connection >= 0) GetHAL().onWsCallEnd.disconnect(_call_end_connection);
+         _local_client.reset();
+@@ -75,13 +85,19 @@ public:
+         AimedTakePhoto    = 0x1A,
+         AppLanAddress     = 0x1B,
+         Pcm               = 0x1C,  // local change: raw int16 LE mono mic audio, robot -> server
++        PcmPlay           = 0x1D,  // local change: raw int16 LE mono audio to play, server -> robot
+     };
+ 
+     enum class Channel : uint8_t {
+         Remote,
+         Local,
++        Usb,  // local change: AVATAR.USB talks to the Mac over the USB-Serial-JTAG port
+     };
+ 
++    explicit WebSocketAvatar(bool usb_mode = false) : _usb_mode(usb_mode)
++    {
++    }
++
+     struct ReceivedMessage {
+         Channel channel;
+         uint32_t generation;
+@@ -91,6 +107,17 @@ public:
+ 
+     void init()
+     {
++        if (_usb_mode) {
++            _local_client = std::make_unique<local_network::AvatarClient>(
++                GetHAL().getFactoryMacString(), []() { return std::string(); }, [](uint32_t, std::vector<uint8_t>) {});
++            startUsbLink();
++            return;
++        }
++
++        // Local change: modem sleep delays inbound packets (and TCP ACKs) by beacon
++        // intervals, which stalls media sends past the socket deadline and drops the link.
++        esp_wifi_set_ps(WIFI_PS_NONE);
++
+         _url = fmt::format("{}/stackChan/ws?deviceType=StackChan", secret_logic::get_server_url());
+ 
+         _local_client = std::make_unique<local_network::AvatarClient>(
+@@ -198,6 +225,10 @@ public:
+         }
+ 
+         for (const auto& msg : messages) {
++            if (msg.channel == Channel::Usb) {
++                handleMessage(msg);
++                continue;
++            }
+             const auto generation =
+                 msg.channel == Channel::Local ? _local_client->generation() : _remote_generation.load();
+             if (msg.generation != generation) continue;
+@@ -387,6 +418,13 @@ public:
+                     }
+                     break;
+                 }
++                case DataType::PcmPlay: {
++                    // Protocol: [Type(1)] [Length(4)] [int16 LE mono PCM at AUDIO_OUTPUT_SAMPLE_RATE]
++                    if (msg.data.size() > 5) {
++                        queuePlayback(msg.data.data() + 5, msg.data.size() - 5);
++                    }
++                    break;
++                }
+                 case DataType::StartAudioStream: {
+                     ESP_LOGI(_tag.c_str(), "Start Audio Stream");
+                     startAudioStream(msg.channel);
+@@ -422,6 +460,7 @@ public:
+ 
+     bool isConnected()
+     {
++        if (_usb_mode) return usbHostAlive();
+         return (_local_client && _local_client->isConnected()) || _remote_connected;
+     }
+ 
+@@ -532,6 +571,182 @@ public:
+         if (!was_enabled) audio_codec->EnableInput(false);
+     }
+ 
++    // ------------------------------------------------ local change: speaker playback
++    void queuePlayback(const uint8_t* data, size_t len)
++    {
++        std::vector<int16_t> samples(len / 2);
++        memcpy(samples.data(), data, samples.size() * 2);
++        {
++            std::lock_guard<std::mutex> lock(_play_mutex);
++            // Keep at most ~2 s queued; a stalled speaker must not eat the heap.
++            if (_play_queued_samples + samples.size() > AUDIO_OUTPUT_SAMPLE_RATE * 2) return;
++            _play_queued_samples += samples.size();
++            _play_queue.push_back(std::move(samples));
++        }
++        _play_cv.notify_one();
++        if (_play_task == nullptr) {
++            _play_running = true;
++            xTaskCreatePinnedToCore(
++                [](void* argument) {
++                    auto* service = static_cast<WebSocketAvatar*>(argument);
++                    service->playbackLoop();
++                    xSemaphoreGive(service->_play_stopped);
++                    vTaskDelete(nullptr);
++                },
++                "avatar_play", 6144, this, 5, &_play_task, 1);
++        }
++    }
++
++    void playbackLoop()
++    {
++        auto audio_codec = Board::GetInstance().GetAudioCodec();
++        if (!audio_codec) return;
++        bool output_on = false;
++        while (_play_running) {
++            std::vector<int16_t> chunk;
++            {
++                std::unique_lock<std::mutex> lock(_play_mutex);
++                _play_cv.wait_for(lock, std::chrono::milliseconds(500),
++                                  [this] { return !_play_queue.empty() || !_play_running; });
++                if (!_play_queue.empty()) {
++                    chunk = std::move(_play_queue.front());
++                    _play_queue.pop_front();
++                    _play_queued_samples -= chunk.size();
++                }
++            }
++            if (chunk.empty()) {
++                // Idle for 500 ms: switch the amplifier off again.
++                if (output_on) audio_codec->EnableOutput(false);
++                output_on = false;
++                continue;
++            }
++            if (!output_on) audio_codec->EnableOutput(true);
++            output_on = true;
++            audio_codec->OutputData(chunk);
++        }
++        if (output_on) audio_codec->EnableOutput(false);
++    }
++
++    void stopPlayback()
++    {
++        if (_play_task == nullptr) return;
++        _play_running = false;
++        _play_cv.notify_all();
++        xSemaphoreTake(_play_stopped, portMAX_DELAY);
++        _play_task = nullptr;
++    }
++
++    // ------------------------------------------------ local change: USB link
++    // Frame: [A5 5A 53 43] [type:1] [len:4 BE] [payload] [crc32:4 LE over type..payload].
++    // The magic and CRC let the Mac resync if a stray log line lands between frames.
++    static constexpr uint8_t UsbMagic[4] = {0xA5, 0x5A, 0x53, 0x43};
++
++    static uint32_t crc32(const uint8_t* data, size_t len)
++    {
++        uint32_t crc = 0xFFFFFFFF;
++        for (size_t i = 0; i < len; ++i) {
++            crc ^= data[i];
++            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
++        }
++        return ~crc;
++    }
++
++    void startUsbLink()
++    {
++        // Logs share the USB port as the secondary console; keep them quiet so they
++        // cannot interleave with frames (the CRC still drops any frame that gets hit).
++        esp_log_level_set("*", ESP_LOG_ERROR);
++        mclog::set_level(mclog::level_error);
++        if (!usb_serial_jtag_is_driver_installed()) {
++            usb_serial_jtag_driver_config_t config = {};
++            config.tx_buffer_size = 32 * 1024;
++            config.rx_buffer_size = 8 * 1024;
++            if (usb_serial_jtag_driver_install(&config) != ESP_OK) {
++                ESP_LOGE(_tag.c_str(), "usb serial jtag driver install failed");
++                return;
++            }
++        }
++        _usb_running = true;
++        xTaskCreatePinnedToCore(
++            [](void* argument) {
++                auto* service = static_cast<WebSocketAvatar*>(argument);
++                service->usbReadLoop();
++                xSemaphoreGive(service->_usb_stopped);
++                vTaskDelete(nullptr);
++            },
++            "avatar_usb_rx", 6144, this, 5, &_usb_task, 0);
++    }
++
++    void stopUsbLink()
++    {
++        if (_usb_task == nullptr) return;
++        _usb_running = false;
++        xSemaphoreTake(_usb_stopped, portMAX_DELAY);
++        _usb_task = nullptr;
++    }
++
++    bool usbHostAlive()
++    {
++        // The Mac pings every 2 s; without it there is nobody to stream to.
++        return _usb_last_rx != 0 && GetHAL().millis() - _usb_last_rx < 6000;
++    }
++
++    void usbReadLoop()
++    {
++        std::vector<uint8_t> buffer;
++        uint8_t chunk[512];
++        while (_usb_running) {
++            const int n = usb_serial_jtag_read_bytes(chunk, sizeof(chunk), pdMS_TO_TICKS(20));
++            if (n <= 0) continue;
++            buffer.insert(buffer.end(), chunk, chunk + n);
++            // Parse as many complete frames as the buffer holds.
++            while (true) {
++                auto it = std::search(buffer.begin(), buffer.end(), std::begin(UsbMagic), std::end(UsbMagic));
++                if (it != buffer.begin()) buffer.erase(buffer.begin(), it);  // drop noise before magic
++                if (buffer.size() < 4 + 5 + 4) break;
++                const uint32_t len = (uint32_t(buffer[5]) << 24) | (uint32_t(buffer[6]) << 16) |
++                                     (uint32_t(buffer[7]) << 8) | uint32_t(buffer[8]);
++                if (len > 128 * 1024) {
++                    buffer.erase(buffer.begin());  // bogus length: skip this magic
++                    continue;
++                }
++                const size_t total = 4 + 5 + len + 4;
++                if (buffer.size() < total) break;
++                const uint8_t* body = buffer.data() + 4;
++                const uint8_t* tail = body + 5 + len;
++                const uint32_t want = uint32_t(tail[0]) | (uint32_t(tail[1]) << 8) | (uint32_t(tail[2]) << 16) |
++                                      (uint32_t(tail[3]) << 24);
++                if (crc32(body, 5 + len) == want) {
++                    _usb_last_rx = GetHAL().millis();
++                    enqueueMessage({Channel::Usb, 0, true, std::vector<uint8_t>(body, body + 5 + len)});
++                    buffer.erase(buffer.begin(), buffer.begin() + total);
++                } else {
++                    buffer.erase(buffer.begin());
++                }
++            }
++            if (buffer.size() > 256 * 1024) buffer.clear();
++        }
++    }
++
++    bool sendUsbPacket(DataType type, const uint8_t* data, size_t len)
++    {
++        if (!usbHostAlive()) return false;
++        std::vector<uint8_t> frame(4 + 5 + len + 4);
++        memcpy(frame.data(), UsbMagic, 4);
++        frame[4] = static_cast<uint8_t>(type);
++        local_network::writeBigEndian(frame.data() + 5, len, 4);
++        if (len != 0) memcpy(frame.data() + 9, data, len);
++        const uint32_t crc = crc32(frame.data() + 4, 5 + len);
++        for (int i = 0; i < 4; ++i) frame[9 + len + i] = static_cast<uint8_t>(crc >> (8 * i));
++        size_t offset = 0;
++        const uint32_t start = GetHAL().millis();
++        while (offset < frame.size() && GetHAL().millis() - start < 500) {
++            const int n = usb_serial_jtag_write_bytes(frame.data() + offset, frame.size() - offset, pdMS_TO_TICKS(100));
++            if (n > 0) offset += n;
++        }
++        return offset == frame.size();
++    }
++
+ private:
+     std::shared_ptr<local_network::AvatarSocket> _websocket;
+     std::unique_ptr<local_network::AvatarClient> _local_client;
+@@ -553,6 +768,18 @@ private:
+     std::queue<ReceivedMessage> _msg_queue;
+     size_t _queued_bytes = 0;
+     std::mutex _send_mutex;
++    const bool _usb_mode;
++    TaskHandle_t _usb_task                = nullptr;
++    SemaphoreHandle_t _usb_stopped        = xSemaphoreCreateBinary();
++    std::atomic_bool _usb_running{false};
++    std::atomic_uint32_t _usb_last_rx{0};
++    TaskHandle_t _play_task               = nullptr;
++    SemaphoreHandle_t _play_stopped       = xSemaphoreCreateBinary();
++    std::atomic_bool _play_running{false};
++    std::mutex _play_mutex;
++    std::condition_variable _play_cv;
++    std::deque<std::vector<int16_t>> _play_queue;
++    size_t _play_queued_samples = 0;
+     TaskHandle_t _audio_task              = nullptr;
+     SemaphoreHandle_t _audio_stopped      = xSemaphoreCreateBinary();
+     std::atomic_bool _audio_running{false};
+@@ -638,7 +865,9 @@ private:
+     void sendPacket(Channel channel, DataType type, const uint8_t* data, size_t len)
+     {
+         std::lock_guard<std::mutex> lock(_send_mutex);
+-        if (channel == Channel::Local) {
++        if (channel == Channel::Usb) {
++            sendUsbPacket(type, data, len);
++        } else if (channel == Channel::Local) {
+             _local_client->send(static_cast<uint8_t>(type), data, len);
+         } else {
+             sendRemotePacket(type, data, len);
+@@ -648,6 +877,10 @@ private:
+     void sendPacket(DataType type, const uint8_t* data, size_t len)
+     {
+         std::lock_guard<std::mutex> lock(_send_mutex);
++        if (_usb_mode) {
++            sendUsbPacket(type, data, len);
++            return;
++        }
+         if (_local_client->send(static_cast<uint8_t>(type), data, len)) return;
+         sendRemotePacket(type, data, len);
+     }
+@@ -655,9 +888,9 @@ private:
+ 
+ class WebsocketAvatarWorker : public mooncake::BasicAbility {
+ public:
+-    WebsocketAvatarWorker()
++    explicit WebsocketAvatarWorker(bool usb_mode = false)
+     {
+-        _service = std::make_unique<WebSocketAvatar>();
++        _service = std::make_unique<WebSocketAvatar>(usb_mode);
+         _service->init();
+     }
+ 
+@@ -693,3 +926,11 @@ void Hal::startWebSocketAvatarService(std::function<void(std::string_view)> onSt
+     onStartLog("Connecting to\nserver...");
+     mooncake::GetMooncake().extensionManager()->createAbility(std::make_unique<WebsocketAvatarWorker>());
+ }
++
++void Hal::startUsbAvatarService(std::function<void(std::string_view)> onStartLog)
++{
++    // Local change: same avatar service, but over the USB cable and without WiFi.
++    mclog::tagInfo(_tag, "start usb avatar service");
++    onStartLog("Waiting for Mac\non USB...");
++    mooncake::GetMooncake().extensionManager()->createAbility(std::make_unique<WebsocketAvatarWorker>(true));
++}
+diff --git a/firmware/main/hal/utils/local_network/avatar_socket.h b/firmware/main/hal/utils/local_network/avatar_socket.h
+index 8af15d7..29e51fa 100644
+--- a/firmware/main/hal/utils/local_network/avatar_socket.h
++++ b/firmware/main/hal/utils/local_network/avatar_socket.h
+@@ -19,7 +19,7 @@ namespace local_network {
+ class AvatarSocket {
+ public:
+     static constexpr uint32_t SendTimeoutMs       = 200;
+-    static constexpr uint32_t RemoteSendTimeoutMs = 1000;
++    static constexpr uint32_t RemoteSendTimeoutMs = 3000;  // local change: was 1000, too tight on busy WiFi
+     AvatarSocket(NetworkInterface& network, int connection_id, uint32_t send_timeout_ms = SendTimeoutMs);
+     ~AvatarSocket();
+     void SetHeader(const char* key, const char* value);
+diff --git a/firmware/main/main.cpp b/firmware/main/main.cpp
+index 4c1f20f..c45c90c 100644
+--- a/firmware/main/main.cpp
++++ b/firmware/main/main.cpp
+@@ -42,6 +42,8 @@ extern "C" void app_main(void)
+         hal_toggles::register_app_id(hal_toggles::App::Ezdata, GetMooncake().installApp(std::make_unique<AppEzdata>()));
+         hal_toggles::register_app_id(hal_toggles::App::Dance, GetMooncake().installApp(std::make_unique<AppDance>()));
+         GetMooncake().installApp(std::make_unique<AppSetup>());
++        // Local change: AVATAR.USB goes last so the launcher indices other apps hardcode stay valid.
++        GetMooncake().installApp(std::make_unique<AppAvatar>(true));
+ 
+         // Main loop
+         while (1) {
+-- 
+2.50.1 (Apple Git-155)
+

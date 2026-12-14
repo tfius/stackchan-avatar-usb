@@ -1,0 +1,230 @@
+From 69450a8b90e90488f172ea9c26019b08415f5df7 Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Sun, 13 Dec 2026 18:39:06 +0800
+Subject: [PATCH 1/5] Local control: mic PCM stream, BLE-settable server URL,
+ persistent home button, AI.AGENT exit swipe
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../common/home_indicator/home_indicator.cpp  |  2 +
+ firmware/main/hal/board/stackchan.cc          | 17 +++++
+ firmware/main/hal/hal_ble.cpp                 | 10 +++
+ firmware/main/hal/hal_ws_avatar.cpp           | 70 +++++++++++++++++++
+ .../hal/utils/secret_logic/secret_logic.cpp   |  7 ++
+ 5 files changed, 106 insertions(+)
+
+diff --git a/firmware/main/apps/common/home_indicator/home_indicator.cpp b/firmware/main/apps/common/home_indicator/home_indicator.cpp
+index 0486c2e..ec9f33f 100644
+--- a/firmware/main/apps/common/home_indicator/home_indicator.cpp
++++ b/firmware/main/apps/common/home_indicator/home_indicator.cpp
+@@ -231,6 +231,8 @@ private:
+ 
+     void update_home_button_visibility()
+     {
++        // Local change: the home button stays visible so apps can always be left.
++        return;
+         if (!_home_button->isHidden()) {
+             if (GetHAL().millis() - _button_show_tick > (_is_first_show ? 1600 : 3000)) {
+                 _is_first_show = false;
+diff --git a/firmware/main/hal/board/stackchan.cc b/firmware/main/hal/board/stackchan.cc
+index e4ab07a..74a4b8e 100644
+--- a/firmware/main/hal/board/stackchan.cc
++++ b/firmware/main/hal/board/stackchan.cc
+@@ -10,6 +10,7 @@
+ #include "settings.h"
+ 
+ #include <esp_log.h>
++#include <esp_system.h>
+ #include <driver/i2c_master.h>
+ #include <wifi_station.h>
+ #include <esp_lcd_panel_io.h>
+@@ -534,7 +535,23 @@ private:
+ 
+         // Update hal touch point
+         hal_bridge::set_touch_point(touch_point.num, touch_point.x, touch_point.y);
++
++        // AI.AGENT takes over the whole device and has no home button, so a
++        // swipe up from the bottom edge restarts back into the launcher.
++        if (hal_bridge::is_xiaozhi_mode()) {
++            if (touch_point.num > 0) {
++                if (exit_swipe_start_y_ < 0 && touch_point.y >= 220) {
++                    exit_swipe_start_y_ = touch_point.y;
++                } else if (exit_swipe_start_y_ >= 0 && exit_swipe_start_y_ - touch_point.y > 60) {
++                    ESP_LOGI(TAG, "exit swipe in AI agent mode, restarting to launcher");
++                    esp_restart();
++                }
++            } else {
++                exit_swipe_start_y_ = -1;
++            }
++        }
+     }
++    int exit_swipe_start_y_ = -1;
+ 
+     void InitializeFt6336()
+     {
+diff --git a/firmware/main/hal/hal_ble.cpp b/firmware/main/hal/hal_ble.cpp
+index 4788231..d2a27c6 100644
+--- a/firmware/main/hal/hal_ble.cpp
++++ b/firmware/main/hal/hal_ble.cpp
+@@ -467,6 +467,16 @@ private:
+ 
+         if (doc["cmd"] == "setWifi") {
+             handle_set_wifi(doc["data"]);
++        } else if (doc["cmd"] == "setServerUrl") {
++            Settings settings("stackchan", true);
++            std::string url = doc["data"]["url"] | "";
++            if (url.empty()) {
++                settings.EraseKey("server_url");
++            } else {
++                settings.SetString("server_url", url);
++            }
++            mclog::tagInfo(_tag, "server url set to '{}', takes effect after restart", url);
++            notify_state(5, "serverUrlSet");
+         } else if (doc["cmd"] == "getWifiStatus") {
+             handle_get_wifi_status();
+         } else if (doc["cmd"] == "handshake") {
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index f860f43..b20f33d 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -9,6 +9,9 @@
+ #include <mooncake.h>
+ #include <mooncake_log.h>
+ #include <board.h>
++#include <audio/audio_codec.h>
++#include <hal/board/config.h>
++#include <algorithm>
+ #include "utils/local_network/avatar_socket.h"
+ #include <esp_log.h>
+ #include <jpg/image_to_jpeg.h>
+@@ -39,6 +42,8 @@ public:
+     ~WebSocketAvatar()
+     {
+         _stopping = true;
++        stopAudioStream();
++        vSemaphoreDelete(_audio_stopped);
+         if (_call_response_connection >= 0) GetHAL().onWsCallResponse.disconnect(_call_response_connection);
+         if (_call_end_connection >= 0) GetHAL().onWsCallEnd.disconnect(_call_end_connection);
+         _local_client.reset();
+@@ -69,6 +74,7 @@ public:
+         StopAudioStream   = 0x19,
+         AimedTakePhoto    = 0x1A,
+         AppLanAddress     = 0x1B,
++        Pcm               = 0x1C,  // local change: raw int16 LE mono mic audio, robot -> server
+     };
+ 
+     enum class Channel : uint8_t {
+@@ -382,9 +388,13 @@ public:
+                     break;
+                 }
+                 case DataType::StartAudioStream: {
++                    ESP_LOGI(_tag.c_str(), "Start Audio Stream");
++                    startAudioStream(msg.channel);
+                     break;
+                 }
+                 case DataType::StopAudioStream: {
++                    ESP_LOGI(_tag.c_str(), "Stop Audio Stream");
++                    stopAudioStream();
+                     break;
+                 }
+                 default:
+@@ -466,6 +476,62 @@ public:
+         _is_streaming = enabled;
+     }
+ 
++    // Local change: stream the first mic channel as raw PCM while requested.
++    void startAudioStream(Channel channel)
++    {
++        _audio_channel = channel;
++        if (_audio_task != nullptr) return;
++        xSemaphoreTake(_audio_stopped, 0);  // drop a stale signal from a task that exited on its own
++        _audio_running = true;
++        if (xTaskCreatePinnedToCore(
++                [](void* argument) {
++                    auto* service = static_cast<WebSocketAvatar*>(argument);
++                    service->audioStreamLoop();
++                    service->_audio_task = nullptr;
++                    xSemaphoreGive(service->_audio_stopped);
++                    vTaskDelete(nullptr);
++                },
++                "avatar_audio", 6144, this, 4, &_audio_task, 1) != pdPASS) {
++            _audio_running = false;
++            _audio_task    = nullptr;
++            ESP_LOGE(_tag.c_str(), "Failed to start audio stream task");
++        }
++    }
++
++    void stopAudioStream()
++    {
++        if (_audio_task == nullptr) return;
++        _audio_running = false;
++        xSemaphoreTake(_audio_stopped, portMAX_DELAY);
++    }
++
++    void audioStreamLoop()
++    {
++        auto audio_codec = Board::GetInstance().GetAudioCodec();
++        if (!audio_codec) {
++            ESP_LOGE(_tag.c_str(), "audio codec unavailable");
++            return;
++        }
++        const size_t channels = std::max(audio_codec->input_channels(), 1);
++        const size_t frames   = AUDIO_INPUT_SAMPLE_RATE / 25;  // 40 ms per packet
++        std::vector<int16_t> input(frames * channels);
++        std::vector<int16_t> mono(frames);
++        const bool was_enabled = audio_codec->input_enabled();
++        if (!was_enabled) audio_codec->EnableInput(true);
++        while (_audio_running && !_stopping) {
++            if (!audio_codec->InputData(input)) {
++                vTaskDelay(pdMS_TO_TICKS(10));
++                continue;
++            }
++            for (size_t i = 0; i < frames; ++i) mono[i] = input[i * channels];
++            if (isConnected()) {
++                sendPacket(_audio_channel, DataType::Pcm, reinterpret_cast<const uint8_t*>(mono.data()),
++                           mono.size() * sizeof(int16_t));
++            }
++        }
++        if (!was_enabled) audio_codec->EnableInput(false);
++    }
++
+ private:
+     std::shared_ptr<local_network::AvatarSocket> _websocket;
+     std::unique_ptr<local_network::AvatarClient> _local_client;
+@@ -487,6 +553,10 @@ private:
+     std::queue<ReceivedMessage> _msg_queue;
+     size_t _queued_bytes = 0;
+     std::mutex _send_mutex;
++    TaskHandle_t _audio_task              = nullptr;
++    SemaphoreHandle_t _audio_stopped      = xSemaphoreCreateBinary();
++    std::atomic_bool _audio_running{false};
++    Channel _audio_channel = Channel::Remote;
+ 
+     void enqueueMessage(ReceivedMessage message)
+     {
+diff --git a/firmware/main/hal/utils/secret_logic/secret_logic.cpp b/firmware/main/hal/utils/secret_logic/secret_logic.cpp
+index 7194b6f..ef13b05 100644
+--- a/firmware/main/hal/utils/secret_logic/secret_logic.cpp
++++ b/firmware/main/hal/utils/secret_logic/secret_logic.cpp
+@@ -5,11 +5,18 @@
+  */
+ #include "secret_logic.h"
+ #include <sdkconfig.h>
++#include <settings.h>
+ 
+ namespace secret_logic {
+ 
+ __attribute__((weak)) std::string get_server_url()
+ {
++    // Local change: a URL stored over BLE (setServerUrl) points the robot at our own server.
++    Settings settings("stackchan", false);
++    auto url = settings.GetString("server_url", "");
++    if (!url.empty()) {
++        return url;
++    }
+ #ifdef CONFIG_STACKCHAN_SERVER_URL
+     return CONFIG_STACKCHAN_SERVER_URL;
+ #else
+-- 
+2.50.1 (Apple Git-155)
+
