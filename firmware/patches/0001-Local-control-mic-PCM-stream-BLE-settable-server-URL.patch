@@ -1,7 +1,7 @@
 From 69450a8b90e90488f172ea9c26019b08415f5df7 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Sun, 13 Dec 2026 18:39:06 +0800
-Subject: [PATCH 1/9] Local control: mic PCM stream, BLE-settable server URL,
+Subject: [PATCH 01/10] Local control: mic PCM stream, BLE-settable server URL,
  persistent home button, AI.AGENT exit swipe
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

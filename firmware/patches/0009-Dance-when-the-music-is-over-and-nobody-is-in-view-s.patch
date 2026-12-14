@@ -1,7 +1,7 @@
 From 2ffae3890aadc9f8fce88636feb469a84fae8742 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 19:34:15 +0800
-Subject: [PATCH 9/9] Dance: when the music is over and nobody is in view,
+Subject: [PATCH 09/10] Dance: when the music is over and nobody is in view,
  sweep right away
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

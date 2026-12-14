@@ -1,0 +1,238 @@
+From e8b14668cc7e791084be862b680f23c266755afd Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 19:43:45 +0800
+Subject: [PATCH 10/10] Dance: phase-locked beat clock, smooth periodic moves
+ sent directly to the servos, small moves with live size/lead
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/hal/hal_ws_avatar.cpp           |   7 +-
+ .../main/stackchan/tracking/face_tracker.cpp  | 136 +++++++++++-------
+ .../main/stackchan/tracking/face_tracker.h    |   7 +
+ 3 files changed, 95 insertions(+), 55 deletions(-)
+
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index 87a033a..2ddc923 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -764,6 +764,8 @@ public:
+             setf("sweep_every_s", t.sweep_every_s);
+             setf("sweep_rate", t.sweep_rate);
+             seti("dance", t.dance);
++            setf("dance_size", t.dance_size);
++            setf("dance_lead_ms", t.dance_lead_ms);
+             setf("recall_after_s", t.recall_after_s);
+             seti("attend", t.attend);
+             seti("motion_thresh", t.motion_thresh);
+@@ -855,7 +857,7 @@ public:
+             "\"ctrl\":%d,\"kf_q\":%.0f,\"kf_r\":%.1f,\"ff_gain\":%.2f,\"damping\":%.2f,\"coast_hold_s\":%.2f,"
+             "\"coast_tau\":%.2f,\"edge_push\":%.0f,\"exp_level\":%d,\"cap_lag_ms\":%.0f,\"vel_deadband\":%.0f,"
+             "\"adapt_boost\":%.2f,\"edge_coast_tau\":%.2f,\"eye_color\":%d,\"eye_sat\":%.2f,\"eye_leds\":%d,\"mnp_half\":%d,\"lock_photo\":%d,\"sweep_after_s\":%.0f,\"sweep_every_s\":%.0f,"
+-            "\"sweep_rate\":%.0f,\"dance\":%d,\"recall_after_s\":%.1f,\"attend\":%d,\"motion_thresh\":%d}}",
++            "\"sweep_rate\":%.0f,\"dance\":%d,\"recall_after_s\":%.1f,\"attend\":%d,\"motion_thresh\":%d,\"dance_size\":%.2f,\"dance_lead_ms\":%.0f}}",
+             t.enabled ? 1 : 0, t.fps, t.infer_ms, t.cap_ms, t.loop_ms, t.fast_pct, (unsigned)t.lost_count,
+             t.loop_50hz_hz, t.ctrl_max_dt_ms, cpu0, cpu1, trk, main_task, t.st_luma, t.st_conv, t.st_msr, t.st_mnp,
+             t.cam_ms, _cpu_top, _v_ms[0], _v_ms[1], _v_ms[2], _v_kb, _st_music.load() ? 1 : 0, _st_bpm.load(),
+@@ -866,7 +868,8 @@ public:
+             tn.hold_end_s, tn.vision_prio, tn.vision_core, tn.yield_ms, tn.ctrl, tn.kf_q, tn.kf_r, tn.ff_gain,
+             tn.damping, tn.coast_hold_s, tn.coast_tau, tn.edge_push, tn.exp_level, tn.cap_lag_ms, tn.vel_deadband,
+             tn.adapt_boost, tn.edge_coast_tau, tn.eye_color, tn.eye_sat, tn.eye_leds, tn.mnp_half, tn.lock_photo, tn.sweep_after_s, tn.sweep_every_s,
+-            tn.sweep_rate, tn.dance, tn.recall_after_s, tn.attend, tn.motion_thresh);
++            tn.sweep_rate, tn.dance, tn.recall_after_s, tn.attend, tn.motion_thresh, tn.dance_size,
++            tn.dance_lead_ms);
+         // remembered face spots, appended as "spots":[[yaw,pitch,score],...]
+         n = std::min<int>(n, sizeof(buf) - 1);
+         if (n > 0 && buf[n - 1] == '}') {
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index d2e86e0..698a34b 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -2211,63 +2211,83 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+         _dance_override.store(-1);
+     }
+     auto dance_motion = [&](auto& motion, float curYaw, float curPitch) {
+-        // Generative dance: a new move every 8 beats, each beat drives the step, louder = bigger.
++        // Rhythmic dance. A beat clock runs at the detected tempo and is nudged toward each detected beat
++        // (phase lock), so it keeps time through missed beats. Moves are smooth periodic curves of that clock,
++        // evaluated ~90 ms ahead to cancel servo lag, and sent straight to the servos.
++        constexpr float kTwoPi = 6.2831853f;
++        const float bpm        = link.bpm > 40.0f ? clampf(link.bpm, 60.0f, 180.0f) : 110.0f;
++        const float beat_s     = 60.0f / bpm;
++        _beat_phase += dt / beat_s;
+         if (link.beat_seq != _dance_beat_seen) {
+             _dance_beat_seen = link.beat_seq;
+-            if (_dance_beats % 8 == 0) {
+-                // Move style follows the tempo: slow songs sway and circle, fast ones bob and look around.
+-                static constexpr int kSlow[] = {1, 3}, kFast[] = {0, 2, 4};
+-                int next = link.bpm > 40.0f && link.bpm < 95.0f    ? kSlow[esp_random() % 2]
+-                           : link.bpm >= 130.0f                    ? kFast[esp_random() % 3]
+-                                                                   : static_cast<int>(esp_random() % 5);
+-                if (next == _dance_pattern) {
+-                    next = (next + 1) % 5;
+-                }
+-                _dance_pattern = next;
+-            }
+-            _dance_beats++;
+-            _dance_dir = -_dance_dir;
+-            if (_dance_beats % 2 == 0) {
+-                _dance_rand_yaw   = static_cast<float>(static_cast<int>(esp_random() % 801) - 400);
+-                _dance_rand_pitch = kNeutralPitch + static_cast<float>(static_cast<int>(esp_random() % 201) - 100);
++            // The beat happened ~60 ms ago (detection latency): the clock should read a whole beat + that.
++            const float want = 0.06f / beat_s;
++            float err        = (_beat_phase - std::floor(_beat_phase)) - want;
++            err -= std::round(err);    // wrap to -0.5..0.5 beats
++            _beat_phase -= 0.35f * err;  // soft correction: follows the music without jerks
++        }
++        // New move every 8 beats, crossfaded over one beat. Tempo picks the style.
++        const int bar8 = static_cast<int>(std::floor(_beat_phase / 8.0f));
++        if (bar8 != _dance_bar) {
++            _dance_bar          = bar8;
++            _dance_prev_pattern = _dance_pattern;
++            static constexpr int kSlow[] = {1, 3}, kFast[] = {0, 2, 0};
++            int next = bpm < 95.0f ? kSlow[esp_random() % 2] : bpm >= 130.0f ? kFast[esp_random() % 3]
++                                                                             : static_cast<int>(esp_random() % 4);
++            if (next == _dance_pattern) {
++                next = (next + 1) % 4;
+             }
+-        }
+-        const float period = link.bpm > 40.0f ? std::clamp(60.0f / link.bpm, 0.33f, 1.2f) : 0.55f;
+-        const float since  = static_cast<float>(GetHAL().millis() - link.beat_ms) * 0.001f;
+-        const float ph     = clampf(since / period, 0.0f, 1.0f);  // 0 on the beat, 1 at the next
+-        const float hit    = (1.0f - ph) * (1.0f - ph);           // sharp accent right on the beat
+-        // Louder music and more bass = bigger moves.
+-        const float amp    = std::min(1.0f, 0.4f + 0.35f * link.mic_level / 100.0f + 0.35f * link.bands[0] / 100.0f);
+-        float ty = 0.0f, tp = kNeutralPitch;
+-        switch (_dance_pattern) {
+-            case 0:  // head bob: nod down on every beat
+-                tp = kNeutralPitch - 90.0f * amp * hit;
+-                break;
+-            case 1:  // sway: side to side, one side per beat
+-                ty = _dance_dir * 220.0f * amp;
+-                break;
+-            case 2:  // sway every two beats + bob on each
+-                ty = ((_dance_beats / 2) % 2 ? 1.0f : -1.0f) * 260.0f * amp;
+-                tp = kNeutralPitch - 60.0f * amp * hit;
+-                break;
+-            case 3: {  // circle, one turn per 4 beats
+-                const float th = 6.2832f * ((_dance_beats % 4) + ph) / 4.0f;
+-                ty             = 240.0f * amp * std::cos(th);
+-                tp             = kNeutralPitch + 90.0f * amp * std::sin(th);
+-                break;
++            _dance_pattern = next;
++            _pattern_switch = _beat_phase;
++        }
++        const float ph   = _beat_phase + tune.dance_lead_ms * 0.001f / beat_s;  // servo-lag lead
++        const float loud = std::min(1.0f, 0.6f + 0.2f * link.mic_level / 100.0f + 0.2f * link.bands[0] / 100.0f) *
++                           tune.dance_size;
++        // Amplitudes the servos can actually follow at this tempo (peak speed ~150 deg/s).
++        // Small moves: they stay crisp on the beat (less to accelerate, less lag) and easy on the power.
++        const float a_b = 50.0f * loud;  // nod depth, 0.1 deg (every beat)
++        const float a_s = 80.0f * loud;  // sway to each side
++        const float a_c = 70.0f * loud;  // circle radius
++        auto offsets = [&](int pattern, float& dy, float& dp) {
++            const float bob = -a_b * (0.5f + 0.5f * std::cos(kTwoPi * ph));  // nod down on every beat
++            switch (pattern) {
++                case 0:  // bob
++                    dy = 0.0f, dp = bob;
++                    break;
++                case 1:  // sway: one side on each beat
++                    dy = a_s * std::cos(kTwoPi * ph / 2.0f), dp = 0.3f * bob;
++                    break;
++                case 2:  // slow sway (one side per 2 beats) + bob on every beat
++                    dy = a_s * std::cos(kTwoPi * ph / 4.0f), dp = bob;
++                    break;
++                default:  // circle, one turn per bar
++                    dy = a_c * std::cos(kTwoPi * ph / 4.0f), dp = 0.5f * a_c * std::sin(kTwoPi * ph / 4.0f);
++                    break;
+             }
+-            default:  // look around: new random accent every 2 beats
+-                ty = _dance_rand_yaw * amp;
+-                tp = _dance_rand_pitch;
+-                break;
+-        }
+-        stepPursuitAxis(ty, _cmd_yaw, _vel_yaw, 12.0f, kPursuitDamping, tune.accel_yaw, 1200.0f, kYawMin,
+-                        kYawMax, curYaw, dt);
+-        stepPursuitAxis(tp, _cmd_pitch, _vel_pitch, 12.0f, kPursuitDamping, tune.accel_pitch, 900.0f,
+-                        kPitchMin, kPitchMax, curPitch, dt);
+-        _cur_gx = clampf(_vel_yaw / 600.0f, -1.0f, 1.0f);  // eyes lead the move
+-        const int out_yaw   = quantizeTenthsWithHysteresis(_cmd_yaw, _vel_yaw, _last_sent_yaw);
+-        const int out_pitch = quantizeTenthsWithHysteresis(_cmd_pitch, _vel_pitch, _last_sent_pitch);
++        };
++        float dy = 0, dp = 0, oy = 0, op = 0;
++        offsets(_dance_pattern, dy, dp);
++        const float w = clampf(_beat_phase - _pattern_switch, 0.0f, 1.0f);
++        if (w < 1.0f) {
++            offsets(_dance_prev_pattern, oy, op);
++            dy = oy + (dy - oy) * w;
++            dp = op + (dp - op) * w;
++        }
++        const float ty = clampf(dy, kYawMin, kYawMax);
++        const float tp = clampf(kNeutralPitch + 40.0f + dp, kPitchMin, kPitchMax);
++        // Ease in from wherever the head was (0.6 s), then follow the curve directly.
++        _dance_entry      = std::min(1.0f, _dance_entry + dt / 0.6f);
++        const float alpha = _dance_entry < 1.0f ? std::min(1.0f, dt / 0.15f) : 1.0f;
++        const float py = _cmd_yaw, pp = _cmd_pitch;
++        _cmd_yaw += (ty - _cmd_yaw) * alpha;
++        _cmd_pitch += (tp - _cmd_pitch) * alpha;
++        _vel_yaw   = (_cmd_yaw - py) / std::max(dt, 1e-3f);
++        _vel_pitch = (_cmd_pitch - pp) / std::max(dt, 1e-3f);
++        (void)curYaw;
++        (void)curPitch;
++        _cur_gx             = clampf(_vel_yaw / 600.0f, -1.0f, 1.0f);  // eyes lead the move
++        const int out_yaw   = static_cast<int>(std::lround(_cmd_yaw));
++        const int out_pitch = static_cast<int>(std::lround(_cmd_pitch));
+         if (out_yaw != _last_sent_yaw || out_pitch != _last_sent_pitch) {
+             motion.streamAnglesTenths(out_yaw, out_pitch);
+             _last_sent_yaw   = out_yaw;
+@@ -2284,6 +2304,11 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+             if (!_dancing) {
+                 _dancing         = true;
+                 _dance_beats     = 0;
++                _dance_entry = 0.0f;  // ease in, and start the beat clock on the last detected beat
++                _dance_bar   = -1;
++                _beat_phase  = link.beat_ms ? static_cast<float>(GetHAL().millis() - link.beat_ms) * 0.001f *
++                                                 (link.bpm > 40.0f ? link.bpm : 110.0f) / 60.0f
++                                           : 0.0f;
+                 _dance_beat_seen = link.beat_seq;
+                 _cmd_yaw         = static_cast<float>(motion.yawServo().getAnimatedAngle());
+                 _cmd_pitch       = static_cast<float>(motion.pitchServo().getAnimatedAngle());
+@@ -2514,6 +2539,11 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+         _dancing          = true;
+         _returned_neutral = false;
+         _dance_beats      = 0;
++        _dance_entry = 0.0f;  // ease in, and start the beat clock on the last detected beat
++        _dance_bar   = -1;
++        _beat_phase  = link.beat_ms ? static_cast<float>(GetHAL().millis() - link.beat_ms) * 0.001f *
++                                         (link.bpm > 40.0f ? link.bpm : 110.0f) / 60.0f
++                                   : 0.0f;
+         _dance_beat_seen  = link.beat_seq;
+         mclog::tagInfo(kTag, "DANCE start bpm={:.0f}", link.bpm);
+     } else if (!want_dance && _dancing) {
+diff --git a/firmware/main/stackchan/tracking/face_tracker.h b/firmware/main/stackchan/tracking/face_tracker.h
+index 127730d..b4cedaa 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.h
++++ b/firmware/main/stackchan/tracking/face_tracker.h
+@@ -79,6 +79,8 @@ public:
+         float sweep_every_s   = 300.0f;   // repeat the sweep this often while nobody is found
+         float sweep_rate      = 400.0f;
+         int dance             = 1;
++        float dance_size      = 1.0f;     // scale of the dance moves (small moves read fine when on the beat)
++        float dance_lead_ms   = 80.0f;    // moves run this far ahead of the beat clock to cancel servo lag
+         float recall_after_s  = 4.0f;     // no face this long -> look at remembered face spots first (0 = off)
+         int attend            = 1;        // glance toward motion while no face is visible
+         int motion_thresh     = 18;       // per-cell brightness change that counts as motion (0..255)        // nobody found after a sweep + music on the mic -> dance to the beat   // sweep speed, 0.1 deg/s (slow enough for detection to keep working)        // show a face photo on screen when the tracker zeroes in        // 1 = refine (MNP) on the 160x120 image instead of 320x240 crops
+@@ -382,6 +384,11 @@ private:
+     std::atomic<int> _dance_override{-1};
+     std::atomic<bool> _dancing_flag{false};
+     int _dance_pattern     = 0;
++    int _dance_prev_pattern = 0;
++    int _dance_bar         = -1;
++    float _beat_phase      = 0.0f;  // beat clock (beats), phase-locked to detected beats
++    float _pattern_switch  = 0.0f;
++    float _dance_entry     = 0.0f;
+     uint32_t _dance_beat_seen = 0;
+     uint32_t _dance_beats  = 0;
+     float _dance_dir       = 1.0f;
+-- 
+2.50.1 (Apple Git-155)
+

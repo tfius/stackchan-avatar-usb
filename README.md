@@ -178,6 +178,7 @@ Set with `ctl.py track tune key=value …` or `POST /api/track {"tune": {...}}`;
 | `recall_after_s` | 4 | no face this long → revisit remembered face spots (0 = off) |
 | `sweep_after_s` / `sweep_every_s` / `sweep_rate` | 15 / 300 / 400 | then sweep the whole range, repeat interval, speed (0.1°/s) |
 | `dance` | 1 | dance to music after a search found nobody (0 = off; the chip still works) |
+| `dance_size` / `dance_lead_ms` | 1.0 / 80 | size of the dance moves / how far ahead of the beat they run (servo lag) |
 | `exp_level` | -1 | camera max auto-exposure level 0..3 (lower = faster, sharper, darker); -1 = driver default |
 | `vision_core` / `vision_prio` | 1 / 1 | where the detector runs |
 | `eye_color` / `eye_sat` / `eye_leds` | 1 / 1.0 / 1 | generative eye colours, how colourful, mirror on body LEDs |
