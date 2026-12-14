@@ -1,7 +1,7 @@
 From e8b14668cc7e791084be862b680f23c266755afd Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 19:43:45 +0800
-Subject: [PATCH 10/12] Dance: phase-locked beat clock, smooth periodic moves
+Subject: [PATCH 10/13] Dance: phase-locked beat clock, smooth periodic moves
  sent directly to the servos, small moves with live size/lead
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

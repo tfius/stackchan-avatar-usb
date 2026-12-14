@@ -1,7 +1,7 @@
 From 37dbc5ff9e1d9dc8a8360203eeb6167568c45d12 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 20:01:47 +0800
-Subject: [PATCH 12/12] Music detection: ends only when beats stop AND the room
+Subject: [PATCH 12/13] Music detection: ends only when beats stop AND the room
  gets quieter than the learned music level; shorter self-motion mute
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

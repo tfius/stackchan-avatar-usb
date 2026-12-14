@@ -1,7 +1,7 @@
 From 4dbd71f5f8196d0d97697448d39dbfcf4ccabf11 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 18:33:04 +0800
-Subject: [PATCH 04/12] AVATAR.USB: on-device face tracking, expressive face,
+Subject: [PATCH 04/13] AVATAR.USB: on-device face tracking, expressive face,
  USB link telemetry
 
 - Face tracker ported from stackchan-gaze (ESP-DL MSR+MNP, 50 Hz eye/neck

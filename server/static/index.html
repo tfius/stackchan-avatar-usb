@@ -149,7 +149,7 @@
       <div class="row">
         <button id="btnTrack" title="On-device face tracking (AVATAR.USB)">Tracking</button>
         <button id="btnOverlay" class="active" title="Draw the face box and motion vectors on the video">Overlay</button>
-        <button id="btnDance" hidden title="Music detected: dance now / stop">Dance</button>
+        <button id="btnDance" title="Dance now / stop (stops by itself after 30 s without music)">Dance</button>
       </div>
       <label>Look-ahead <span id="laV">80 ms</span></label>
       <input id="lookahead" type="range" min="0" max="300" step="10" value="80" title="Aim where the face will be this far ahead">
@@ -271,7 +271,7 @@ let lastFace = null, lastFaceAt = 0, overlayOn = true;
 function applyTrack(t) {
   if (!t) return;
   $("btnTrack").classList.toggle("active", !!t.on);
-  $("btnDance").hidden = !(t.music || t.dancing);  // works with tracking on or off
+  $("btnDance").hidden = false;  // always available, tracking on or off
   $("btnDance").textContent = t.dancing ? "Stop dance" : `Dance${t.bpm ? " (" + t.bpm.toFixed(0) + " bpm)" : ""}`;
   $("btnDance").classList.toggle("active", !!t.dancing);
   renderTuning(t.tune);

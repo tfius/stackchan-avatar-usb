@@ -1,7 +1,7 @@
 From 5855845c1b363a99a1e5cd646beb28e5397cecc4 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 19:30:00 +0800
-Subject: [PATCH 08/12] AVATAR.USB: audio-reactive dance (4-band analysis,
+Subject: [PATCH 08/13] AVATAR.USB: audio-reactive dance (4-band analysis,
  eyes/mouth/LEDs/moves follow the music), dance works with tracking off,
  sticky music detection, on-screen equalizer
 

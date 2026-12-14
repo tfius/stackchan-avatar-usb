@@ -1,7 +1,7 @@
 From ba1f35041fcc10814831ec481fc625b6bf23d273 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 19:17:31 +0800
-Subject: [PATCH 06/12] AVATAR.USB: lock photo, search (face memory, motion
+Subject: [PATCH 06/13] AVATAR.USB: lock photo, search (face memory, motion
  attention, sweep), dance to music
 
 - Face photo on screen when the tracker zeroes in.

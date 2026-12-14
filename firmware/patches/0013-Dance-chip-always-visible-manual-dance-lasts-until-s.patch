@@ -1,0 +1,80 @@
+From 923ddaa5f7c794ea9d0de506f0ce1d5c514cef7d Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 20:06:13 +0800
+Subject: [PATCH 13/13] Dance: chip always visible; manual dance lasts until
+ stop or 30 s without a beat
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/apps/app_avatar/app_avatar.cpp      | 15 +++++----------
+ firmware/main/stackchan/tracking/face_tracker.cpp | 11 ++++++-----
+ 2 files changed, 11 insertions(+), 15 deletions(-)
+
+diff --git a/firmware/main/apps/app_avatar/app_avatar.cpp b/firmware/main/apps/app_avatar/app_avatar.cpp
+index f7bbe40..d65150c 100644
+--- a/firmware/main/apps/app_avatar/app_avatar.cpp
++++ b/firmware/main/apps/app_avatar/app_avatar.cpp
+@@ -640,19 +640,14 @@ void AppAvatar::update_link_face()
+         }
+     }
+ 
+-    // Dance chip: shown while music is heard (or while dancing); label follows the state.
++    // Dance chip: always there; "dance" / "stop" follows the state.
+     if (_dance_button) {
+-        auto& tracker  = tracking::FaceTracker::getInstance();
+-        const int show = tracker.isDancing() ? 2 : st.music ? 1 : 0;
++        const int show = tracking::FaceTracker::getInstance().isDancing() ? 2 : 1;
+         if (show != _dance_shown) {
+             _dance_shown = show;
+-            if (show == 0) {
+-                lv_obj_add_flag(_dance_button, LV_OBJ_FLAG_HIDDEN);
+-            } else {
+-                lv_obj_remove_flag(_dance_button, LV_OBJ_FLAG_HIDDEN);
+-                lv_label_set_text(_dance_label, show == 2 ? LV_SYMBOL_AUDIO " stop" : LV_SYMBOL_AUDIO " dance");
+-                lv_obj_set_style_bg_color(_dance_button, lv_color_hex(show == 2 ? 0xFF4F8B : 0xB066FF), 0);
+-            }
++            lv_obj_remove_flag(_dance_button, LV_OBJ_FLAG_HIDDEN);
++            lv_label_set_text(_dance_label, show == 2 ? LV_SYMBOL_AUDIO " stop" : LV_SYMBOL_AUDIO " dance");
++            lv_obj_set_style_bg_color(_dance_button, lv_color_hex(show == 2 ? 0xFF4F8B : 0xB066FF), 0);
+         }
+     }
+ 
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index d6afcdd..87e4757 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -2206,9 +2206,10 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+     // Local change: dance, shared by tracking on and off. The chip/server can force it ("on" lasts until
+     // stopped or until no beat has been heard for 10 s); automatic dancing needs tracking (after a search).
+     const auto link         = GetHAL().getUsbAvatarStatus();
+-    // Music state (robust: ends only when beats stop and the room gets quieter), or a beat in the last 10 s.
+-    const bool beats_recent = link.music || (link.beat_ms != 0 && GetHAL().millis() - link.beat_ms < 10000);
+-    if (_dance_override.load() != -1 && !beats_recent) {
++    // Manual control is simple: "dance" lasts until "stop" or 30 s without any beat; "stop" lasts until the
++    // music is over (so it doesn't restart by itself during the same song).
++    const bool silence_30s = link.beat_ms == 0 || GetHAL().millis() - link.beat_ms > 30000;
++    if ((_dance_override.load() == 1 && silence_30s) || (_dance_override.load() == 0 && !link.music)) {
+         _dance_override.store(-1);
+     }
+     auto dance_motion = [&](auto& motion, float curYaw, float curPitch) {
+@@ -2328,7 +2329,7 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+ 
+     // Handle transition back to disabled state cleanly once
+     if (!enabled) {
+-        const bool forced = _dance_override.load() == 1 && beats_recent && !_synthetic_active.load();
++        const bool forced = _dance_override.load() == 1 && !_synthetic_active.load();
+         if (forced && stackchan.hasMotion()) {
+             auto& motion     = stackchan.motion();
+             auto motion_lock = motion.scopedLock();
+@@ -2564,7 +2565,7 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+     // Local change: dance. After a sweep found nobody, steady beats on the mic make the head dance; the
+     // chip/server can force it (see dance_motion above).
+     const int dance_ovr   = _dance_override.load();
+-    const bool forced     = dance_ovr == 1 && beats_recent && !is_synth;
++    const bool forced     = dance_ovr == 1 && !is_synth;
+     const bool want_dance = forced || (dance_ovr == -1 && tune.dance && !is_synth && !face_fresh && !face_coast &&
+                                        !face_hold && _sweep_idx < 0 && _swept_since_face && link.music);
+     _dancing_flag.store(want_dance);
+-- 
+2.50.1 (Apple Git-155)
+

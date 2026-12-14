@@ -48,7 +48,7 @@ your Mac. No cloud, no app, no WiFi needed.
   hears into bass, low-mid, mid and high: size follows loudness and bass,
   eyes that grow with the volume, pulse and dip on the beat, drift in colour with the tempo and jump every bar,
   winks every 8th beat, a mouth that sings with the bass and pops on sharp beats, matching LEDs and a little
-  equalizer on screen. A **♪ dance** chip pops up whenever music is heard (tracking on or off) — tap to dance
+  equalizer on screen. The **♪ dance** chip is always on screen (tracking on or off) — tap to dance
   right away or to stop. The browser's **Hearing** panel shows the live bands, loudness, beats and tempo.
 - **Camera, microphone and speaker over USB**; the home button hides itself (swipe up from the bottom edge).
 

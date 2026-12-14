@@ -1,7 +1,7 @@
 From e9ef9dc5498eec147277a82363907ab8f85fcefb Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 19:52:15 +0800
-Subject: [PATCH 11/12] Dance: generative Lissajous curves (eights, circles,
+Subject: [PATCH 11/13] Dance: generative Lissajous curves (eights, circles,
  knots) morphing at random times, squeezed time per beat, irregular listening
  freezes; no beats from own servo noise
 
