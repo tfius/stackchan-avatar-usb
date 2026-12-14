@@ -42,9 +42,12 @@ your Mac. No cloud, no app, no WiFi needed.
      reboots, frequent and recent spots first).
   3. *Sweep* — a slow scan over the whole ±115° yaw range at three heights, repeated every 5 minutes.
 - **Dancing to music** — the microphone listens for beats on the robot. When nobody was found and music plays,
-  it dances: a new move every 8 beats (bob, sway, circles, look-arounds), eyes changing colour on every beat,
-  mouth popping on the beat. A **♪ dance** chip pops up on screen whenever music is heard — tap to dance right
-  away or to stop.
+  it dances. The robot splits what it hears into bass, low-mid, mid and high, and everything follows the music:
+  move style by tempo (slow songs sway and circle, fast ones bob and look around), size by loudness and bass,
+  eyes that grow with the volume, pulse and dip on the beat, drift in colour with the tempo and jump every bar,
+  winks every 8th beat, a mouth that sings with the bass and pops on sharp beats, matching LEDs and a little
+  equalizer on screen. A **♪ dance** chip pops up whenever music is heard (tracking on or off) — tap to dance
+  right away or to stop. The browser's **Hearing** panel shows the live bands, loudness, beats and tempo.
 - **Camera, microphone and speaker over USB**; the home button hides itself (swipe up from the bottom edge).
 
 **On the Mac (`server/`)**

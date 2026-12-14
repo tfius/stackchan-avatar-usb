@@ -1,7 +1,7 @@
 From 301290768bf41279302ab169eb67c4ee14352bed Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Mon, 14 Dec 2026 19:19:58 +0800
-Subject: [PATCH 7/7] AVATAR.USB: dance chip (start/stop dancing when music is
+Subject: [PATCH 7/8] AVATAR.USB: dance chip (start/stop dancing when music is
  heard), dance override from the server
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

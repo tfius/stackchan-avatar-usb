@@ -150,6 +150,15 @@
       <input id="lookahead" type="range" min="0" max="300" step="10" value="80" title="Aim where the face will be this far ahead">
       <div id="trackStats">no tracker data yet (open AVATAR.USB on the robot)</div>
     </div>
+    <div class="panel" id="hearPanel" hidden>
+      <h2>Hearing <span id="hearInfo" style="float:right;text-transform:none;letter-spacing:0"></span></h2>
+      <canvas id="hear" width="600" height="200" style="width:100%;height:100px;display:block"></canvas>
+      <div class="legend">
+        <span><i style="background:#ff4f6b"></i>bass</span><span><i style="background:#ffb020"></i>low-mid</span>
+        <span><i style="background:#4ade80"></i>mid</span><span><i style="background:#38bdf8"></i>high</span>
+        <span><i style="background:#a78bfa"></i>beat</span>
+      </div>
+    </div>
     <div class="panel">
       <h2>Talk</h2>
       <form class="row" id="sayForm">
@@ -199,7 +208,8 @@ function connect() {
 }
 
 function onEvent(ev) {
-  if (ev.event === "face") { lastFace = ev.face; lastFaceAt = performance.now(); return drawOverlay(); }
+  if (ev.event === "hear") return onHear(ev.au);
+  if (ev.event === "face") { lastFace = ev.face; lastFaceAt = performance.now(); if (ev.face.au) onHear(ev.face.au); return drawOverlay(); }
   if (ev.event === "track") { if (ev.state) applyState(ev.state); return; }
   if (ev.state) applyState(ev.state);
   if (ev.event && ev.event !== "state" && ev.event !== "move")
@@ -253,7 +263,7 @@ let lastFace = null, lastFaceAt = 0, overlayOn = true;
 function applyTrack(t) {
   if (!t) return;
   $("btnTrack").classList.toggle("active", !!t.on);
-  $("btnDance").hidden = !(t.on && (t.music || t.dancing));
+  $("btnDance").hidden = !(t.music || t.dancing);  // works with tracking on or off
   $("btnDance").textContent = t.dancing ? "Stop dance" : `Dance${t.bpm ? " (" + t.bpm.toFixed(0) + " bpm)" : ""}`;
   $("btnDance").classList.toggle("active", !!t.dancing);
   if (t.tune && document.activeElement !== $("lookahead")) {
@@ -329,6 +339,42 @@ function drawOverlay() {
   g.fillStyle = "#fff"; g.textBaseline = "top"; g.fillText(phase, 16, 12);
 }
 setInterval(() => { if (lastFace && performance.now() - lastFaceAt > 1500) drawOverlay(); }, 500);
+
+// ---------------------------------------------------------------- hearing (robot microphone analysis)
+// au = [level, bass, lowmid, mid, high, onset, beat_seq, bpm, music]
+const hearHist = [];             // last ~8 s at ~20 Hz: {lvl, bass, beat}
+let hearBeat = -1, hearAt = 0;
+const BAND_COLORS = ["#ff4f6b", "#ffb020", "#4ade80", "#38bdf8"];
+function onHear(au) {
+  if (!au) return;
+  const [lvl, b0, b1, b2, b3, onset, seq, bpm, music] = au;
+  const beat = hearBeat >= 0 && seq !== hearBeat;
+  hearBeat = seq; hearAt = performance.now();
+  hearHist.push({ lvl, bass: b0, beat });
+  if (hearHist.length > 160) hearHist.shift();
+  $("hearPanel").hidden = false;
+  $("hearInfo").textContent = music ? `music · ${Math.round(bpm)} bpm` : "listening";
+  const c = $("hear"), g = c.getContext("2d"), W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+  // band bars (left)
+  [b0, b1, b2, b3].forEach((v, i) => {
+    const h = (H - 20) * v / 100;
+    g.fillStyle = BAND_COLORS[i]; g.fillRect(10 + i * 34, H - 10 - h, 26, h);
+  });
+  // history (right): bass area, loudness line, beat ticks
+  const x0 = 160, w = W - x0 - 10, step = w / 160;
+  g.fillStyle = "rgba(255,79,107,.25)"; g.beginPath(); g.moveTo(x0, H - 10);
+  hearHist.forEach((p, i) => g.lineTo(x0 + i * step, H - 10 - (H - 20) * p.bass / 100));
+  g.lineTo(x0 + (hearHist.length - 1) * step, H - 10); g.fill();
+  g.strokeStyle = "#a78bfa"; g.lineWidth = 2;
+  hearHist.forEach((p, i) => { if (p.beat) { g.beginPath(); g.moveTo(x0 + i * step, 8); g.lineTo(x0 + i * step, H - 8); g.stroke(); } });
+  g.strokeStyle = getComputedStyle(document.body).color; g.lineWidth = 2.5; g.beginPath();
+  hearHist.forEach((p, i) => { const y = H - 10 - (H - 20) * p.lvl / 100; i ? g.lineTo(x0 + i * step, y) : g.moveTo(x0, y); });
+  g.stroke();
+  // onset flash
+  if (onset > 30) { g.fillStyle = `rgba(167,139,250,${onset / 200})`; g.fillRect(0, 0, W, 4); }
+}
+setInterval(() => { if (hearAt && performance.now() - hearAt > 3000) $("hearPanel").hidden = true; }, 1000);
 
 let decoding = false;
 async function drawJpeg(bytes) {

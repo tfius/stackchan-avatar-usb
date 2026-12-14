@@ -1,0 +1,566 @@
+From 5855845c1b363a99a1e5cd646beb28e5397cecc4 Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 19:30:00 +0800
+Subject: [PATCH 8/8] AVATAR.USB: audio-reactive dance (4-band analysis,
+ eyes/mouth/LEDs/moves follow the music), dance works with tracking off,
+ sticky music detection, on-screen equalizer
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/apps/app_avatar/app_avatar.cpp  |  52 ++++-
+ firmware/main/apps/app_avatar/app_avatar.h    |   2 +
+ firmware/main/hal/hal.h                       |   2 +
+ firmware/main/hal/hal_ws_avatar.cpp           |  60 +++++-
+ firmware/main/stackchan/stackchan.cpp         |  40 +++-
+ .../main/stackchan/tracking/face_tracker.cpp  | 182 ++++++++++++------
+ 6 files changed, 261 insertions(+), 77 deletions(-)
+
+diff --git a/firmware/main/apps/app_avatar/app_avatar.cpp b/firmware/main/apps/app_avatar/app_avatar.cpp
+index 7080754..f7bbe40 100644
+--- a/firmware/main/apps/app_avatar/app_avatar.cpp
++++ b/firmware/main/apps/app_avatar/app_avatar.cpp
+@@ -316,7 +316,7 @@ void AppAvatar::onClose()
+         }
+         delete_photo();
+         GetHAL().setMicListen(false);
+-        for (auto** dot : {&_cam_dot, &_mic_dot, &_dance_button}) {
++        for (auto** dot : {&_cam_dot, &_mic_dot, &_dance_button, &_eq[0], &_eq[1], &_eq[2], &_eq[3]}) {
+             if (*dot) {
+                 lv_obj_delete(*dot);
+                 *dot = nullptr;
+@@ -381,6 +381,20 @@ void AppAvatar::create_track_toggle()
+     lv_obj_set_style_text_color(_dance_label, lv_color_white(), 0);
+     lv_obj_center(_dance_label);
+ 
++    // Little equalizer under the face while dancing: bass, low-mid, mid, high.
++    static constexpr uint32_t kBandColor[4] = {0xFF4F6B, 0xFFB020, 0x4ADE80, 0x38BDF8};
++    for (int k = 0; k < 4; ++k) {
++        _eq[k] = lv_obj_create(lv_screen_active());
++        lv_obj_remove_flag(_eq[k], LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_remove_flag(_eq[k], LV_OBJ_FLAG_CLICKABLE);
++        lv_obj_set_style_border_width(_eq[k], 0, 0);
++        lv_obj_set_style_radius(_eq[k], 2, 0);
++        lv_obj_set_style_bg_color(_eq[k], lv_color_hex(kBandColor[k]), 0);
++        lv_obj_set_size(_eq[k], 8, 4);
++        lv_obj_align(_eq[k], LV_ALIGN_BOTTOM_MID, -18 + k * 12, -14);
++        lv_obj_add_flag(_eq[k], LV_OBJ_FLAG_HIDDEN);
++    }
++
+     // Live indicators, bottom right: red = camera streaming, cyan = microphone streaming (pulses with sound).
+     auto make_dot = [](uint32_t color, int x) {
+         lv_obj_t* dot = lv_obj_create(lv_screen_active());
+@@ -515,8 +529,10 @@ void AppAvatar::update_link_face()
+     const auto st      = GetHAL().getUsbAvatarStatus();
+     auto& avatar       = GetStackChan().avatar();
+     const bool tracking = tracking::FaceTracker::getInstance().isEnabled();
+-    // Listen for music while tracking (beat detection runs on the robot; nothing is streamed).
+-    GetHAL().setMicListen(tracking && tracking::FaceTracker::getInstance().getTuning().dance);
++    // Listen for music (beat detection runs on the robot; nothing is streamed) whether or not tracking is on,
++    // so the dance chip works either way.
++    GetHAL().setMicListen(tracking::FaceTracker::getInstance().getTuning().dance ||
++                          tracking::FaceTracker::getInstance().danceOverride() == 1);
+ 
+     // Mouth: lip sync while speaking, otherwise a shape for what the robot is doing.
+     using Look         = StackChan::TrackLook;
+@@ -548,11 +564,11 @@ void AppAvatar::update_link_face()
+             case Look::Locked:  // smile for 2 s when the lock lands (arc below), then calm
+                 open = 8.0f + 2.0f * std::sin(t * 1.1f);
+                 break;
+-            case Look::Dance: {  // "o" pops on every beat
++            case Look::Dance: {  // sings with the bass, "o" pops on sharp beats
+                 const float since = (now - st.beat_ms) * 0.001f;
+-                open              = since < 0.15f ? 45.0f : 6.0f;
+-                rate              = 0.5f;
+-                shift             = GetStackChan().trackingGazeX() * 30.0f;
++                open = since < 0.12f && st.onset > 30 ? 52.0f : 8.0f + 45.0f * st.bands[0] / 100.0f;
++                rate  = 0.55f;
++                shift = GetStackChan().trackingGazeX() * 30.0f;
+                 break;
+             }
+             case Look::Lost:  // surprised "o", toward where the face went
+@@ -571,8 +587,8 @@ void AppAvatar::update_link_face()
+     if (!st.speaking && !_sleepy && look == Look::Locked && in_look < 2000) {
+         smile = static_cast<int>(std::min(1.0f, in_look / 250.0f) * 80.0f);
+     }
+-    if (!st.speaking && look == Look::Dance && now - st.beat_ms >= 150) {
+-        smile = 70;  // grinning between beats, "o" on the beat
++    if (!st.speaking && look == Look::Dance && now - st.beat_ms >= 150 && st.bands[0] < 35) {
++        smile = 30 + st.mic_level * 6 / 10;  // quieter moments: a smile, wider when louder
+     }
+     if (static_cast<int32_t>(now - _manual_face_until) < 0) {
+         _mouth_w = _mouth_x = -12345;  // explicit face command showing; re-apply ours afterwards
+@@ -608,10 +624,26 @@ void AppAvatar::update_link_face()
+ 
+     update_lock_photo();
+ 
++    // Equalizer while dancing (heights only rewritten when they change).
++    const bool dancing_look = GetStackChan().trackingLook() == StackChan::TrackLook::Dance;
++    for (int k = 0; k < 4; ++k) {
++        if (!_eq[k]) continue;
++        const int hgt = dancing_look ? 4 + st.bands[k] * 30 / 100 : 0;
++        if (hgt == _eq_h[k]) continue;
++        _eq_h[k] = hgt;
++        if (hgt == 0) {
++            lv_obj_add_flag(_eq[k], LV_OBJ_FLAG_HIDDEN);
++        } else {
++            lv_obj_remove_flag(_eq[k], LV_OBJ_FLAG_HIDDEN);
++            lv_obj_set_height(_eq[k], hgt);
++            lv_obj_align(_eq[k], LV_ALIGN_BOTTOM_MID, -18 + k * 12, -14);
++        }
++    }
++
+     // Dance chip: shown while music is heard (or while dancing); label follows the state.
+     if (_dance_button) {
+         auto& tracker  = tracking::FaceTracker::getInstance();
+-        const int show = !tracking ? 0 : tracker.isDancing() ? 2 : st.music ? 1 : 0;
++        const int show = tracker.isDancing() ? 2 : st.music ? 1 : 0;
+         if (show != _dance_shown) {
+             _dance_shown = show;
+             if (show == 0) {
+diff --git a/firmware/main/apps/app_avatar/app_avatar.h b/firmware/main/apps/app_avatar/app_avatar.h
+index 7a4e447..fe7f2fa 100644
+--- a/firmware/main/apps/app_avatar/app_avatar.h
++++ b/firmware/main/apps/app_avatar/app_avatar.h
+@@ -55,6 +55,8 @@ private:
+     void update_track_toggle();
+ 
+     // Local change: face shows the USB link's activity (lip sync, sleepy without the Mac, live dots)
++    lv_obj_t* _eq[4]        = {nullptr, nullptr, nullptr, nullptr};  // equalizer bars while dancing
++    int _eq_h[4]            = {-1, -1, -1, -1};
+     lv_obj_t* _dance_button = nullptr;  // pops up when music is heard: start/stop dancing
+     lv_obj_t* _dance_label  = nullptr;
+     int _dance_shown        = -1;
+diff --git a/firmware/main/hal/hal.h b/firmware/main/hal/hal.h
+index 166c85f..211cbdf 100644
+--- a/firmware/main/hal/hal.h
++++ b/firmware/main/hal/hal.h
+@@ -47,6 +47,8 @@ struct UsbAvatarStatus_t {
+     uint32_t beat_seq  = 0;      // increments on every detected beat
+     float bpm          = 0.0f;   // tempo estimate
+     uint32_t beat_ms   = 0;      // millis() of the last beat
++    uint8_t bands[4]   = {0, 0, 0, 0};  // bass <150 Hz, low-mid, mid, high >2.5 kHz; 0..100, auto-gained per band
++    uint8_t onset      = 0;      // how sharply the sound just jumped (0..100)
+ };
+ 
+ struct WsTextMessage_t {
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index 4cc5ee9..87a033a 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -50,13 +50,41 @@ static std::atomic_uint32_t _st_play_until{0};
+ static std::atomic_bool _listen_req{false}, _st_music{false};
+ static std::atomic_uint32_t _st_beat_seq{0}, _st_beat_ms{0};
+ static std::atomic<float> _st_bpm{0.0f};
++static std::atomic_uint8_t _st_band[4] = {0, 0, 0, 0};
++static std::atomic_uint8_t _st_onset{0};
++
++// Four-band loudness per 40 ms frame from one-pole low-passes (fs = 24 kHz): bass < 150 Hz, 150-600 Hz,
++// 600-2500 Hz, > 2500 Hz. Each band is normalized by its own slowly decaying peak, so quiet music still moves.
++struct BandMeter {
++    float lp150 = 0, lp600 = 0, lp2500 = 0;
++    float peak[4] = {200, 200, 200, 200};
++    void feed(const int16_t* s, size_t n)
++    {
++        constexpr float a150 = 0.0385f, a600 = 0.145f, a2500 = 0.480f;
++        double acc[4] = {0, 0, 0, 0};
++        for (size_t i = 0; i < n; ++i) {
++            const float x = s[i];
++            lp150 += a150 * (x - lp150);
++            lp600 += a600 * (x - lp600);
++            lp2500 += a2500 * (x - lp2500);
++            const float b[4] = {lp150, lp600 - lp150, lp2500 - lp600, x - lp2500};
++            for (int k = 0; k < 4; ++k) acc[k] += double(b[k]) * b[k];
++        }
++        for (int k = 0; k < 4; ++k) {
++            const float rms = std::sqrt(float(acc[k] / std::max<size_t>(n, 1)));
++            peak[k]         = std::max({rms, peak[k] * 0.995f, 120.0f});  // ~5 s decay, floor ignores hiss
++            _st_band[k]     = static_cast<uint8_t>(std::clamp(rms / peak[k] * 100.0f, 0.0f, 100.0f));
++        }
++    }
++};
+ 
+ // Energy-onset beat detector over 40 ms mic frames: a beat is a jump of >4 dB over the ~1 s average while
+ // loud enough; music = at least 6 beats in the last 6 s. Tempo = median of recent beat intervals.
+ struct BeatDetector {
+     float avg_db = -90.0f, prev_db = -90.0f;
+     uint32_t last_beat = 0, beats[16] = {0};
+-    int nb = 0;
++    int nb        = 0;
++    bool music_on = false;
+     void feed(const int16_t* s, size_t n, uint32_t now)
+     {
+         double acc = 0;
+@@ -64,6 +92,7 @@ struct BeatDetector {
+         const float rms = std::sqrt(float(acc / std::max<size_t>(n, 1)));
+         const float db  = 20.0f * std::log10(rms + 1.0f);
+         const bool onset = db - avg_db > 4.0f && db > prev_db && rms > 250.0f && now - last_beat > 280;
++        _st_onset        = static_cast<uint8_t>(std::clamp((db - avg_db) * 8.0f, 0.0f, 100.0f));
+         avg_db += (db - avg_db) * 0.05f;
+         prev_db = db;
+         if (onset) {
+@@ -84,9 +113,13 @@ struct BeatDetector {
+                 _st_bpm = 60000.0f / iv[k / 2];
+             }
+         }
++        // Music latches on after 6 beats in 6 s and only lets go after 6 s without any beat: a dancing head
++        // (servo noise, moving mic) misses beats, and the dance must not flicker off.
+         int recent = 0;
+         for (int i = 0; i < std::min(nb, 16); ++i) recent += now - beats[i] < 6000;
+-        _st_music = recent >= 6 && now - last_beat < 3000;
++        if (!music_on && recent >= 6) music_on = true;
++        if (music_on && now - last_beat > 6000) music_on = false;
++        _st_music = music_on;
+     }
+ };
+ 
+@@ -773,6 +806,14 @@ public:
+                 n += snprintf(buf + n, sizeof(buf) - n, ",\"box\":[%d,%d,%d,%d]", t.face_box[0], t.face_box[1],
+                               t.face_box[2], t.face_box[3]);
+             }
++            {
++                const auto au = GetHAL().getUsbAvatarStatus();
++                if (_listen_req || au.mic) {
++                    n += snprintf(buf + n, sizeof(buf) - n, ",\"au\":[%u,%u,%u,%u,%u,%u,%lu,%.0f,%d]",
++                                  au.mic_level, au.bands[0], au.bands[1], au.bands[2], au.bands[3], au.onset,
++                                  (unsigned long)au.beat_seq, au.bpm, au.music ? 1 : 0);
++                }
++            }
+             if (t.motion_age_ms < 600.0f) {
+                 n += snprintf(buf + n, sizeof(buf) - n, ",\"mo\":[%.3f,%.3f,%d]", t.motion_x, t.motion_y,
+                               t.motion_cells);
+@@ -786,6 +827,17 @@ public:
+             sendPacket(_camera_channel, DataType::FaceTrack, (const uint8_t*)buf, std::min<size_t>(n, sizeof(buf)));
+         }
+ 
++        // Tracking off but listening: still send what it hears (for the page's Hearing panel), ~20 Hz.
++        if (!t.enabled && _listen_req && now - _face_time >= 50) {
++            _face_time    = now;
++            const auto au = GetHAL().getUsbAvatarStatus();
++            const int n   = snprintf(buf, sizeof(buf),
++                                     "{\"t\":\"a\",\"ph\":%d,\"au\":[%u,%u,%u,%u,%u,%u,%lu,%.0f,%d]}",
++                                     tracker.isDancing() ? 7 : 0, au.mic_level, au.bands[0], au.bands[1], au.bands[2],
++                                     au.bands[3], au.onset, (unsigned long)au.beat_seq, au.bpm, au.music ? 1 : 0);
++            sendPacket(_camera_channel, DataType::FaceTrack, (const uint8_t*)buf, std::min<size_t>(n, sizeof(buf)));
++        }
++
+         if (now - _face_stats_time < 1000) return;
+         _face_stats_time = now;
+         float cpu0 = 0, cpu1 = 0, trk = 0, main_task = 0;
+@@ -997,6 +1049,7 @@ public:
+             audio_codec->EnableInput(true);  // WiFi app: enabled on first use, as before
+         }
+         BeatDetector beats;
++        BandMeter bands;
+         while (_audio_running && !_stopping) {
+             const bool want = _mic_send || _listen_req;
+             if (!audio_codec->InputData(input)) {
+@@ -1010,6 +1063,7 @@ public:
+             for (size_t i = 0; i < frames; ++i) mono[i] = input[i * channels];
+             _st_mic_level = pcm_level(mono.data(), mono.size());
+             beats.feed(mono.data(), mono.size(), GetHAL().millis());
++            bands.feed(mono.data(), mono.size());
+             if (_mic_send && isConnected()) {
+                 sendPacket(_audio_channel, DataType::Pcm, reinterpret_cast<const uint8_t*>(mono.data()),
+                            mono.size() * sizeof(int16_t));
+@@ -1407,6 +1461,8 @@ UsbAvatarStatus_t Hal::getUsbAvatarStatus()
+     s.beat_seq   = _st_beat_seq;
+     s.bpm        = _st_bpm;
+     s.beat_ms    = _st_beat_ms;
++    for (int k = 0; k < 4; ++k) s.bands[k] = (s.mic || _listen_req) ? _st_band[k].load() : 0;
++    s.onset = (s.mic || _listen_req) ? _st_onset.load() : 0;
+     return s;
+ }
+ 
+diff --git a/firmware/main/stackchan/stackchan.cpp b/firmware/main/stackchan/stackchan.cpp
+index 8737918..d54ea21 100644
+--- a/firmware/main/stackchan/stackchan.cpp
++++ b/firmware/main/stackchan/stackchan.cpp
+@@ -92,8 +92,12 @@ void stackchan::StackChan::animateTrackingEyes(TrackLook look, float gx, float g
+         uint32_t color_tick = 0;
+         uint32_t last_l     = 0xFFFFFFFF, last_r = 0xFFFFFFFF, last_led = 0xFFFFFFFF;
+         uint32_t beat_seen  = 0;      // dance: colour jumps and eye pulse on every beat
++        uint32_t beat_count = 0;
+         float dance_hue     = 0.0f;
+         float pulse         = 0.0f;
++        float loud = 0, bass = 0, high = 0;   // smoothed audio features (0..1)
++        int wink_eye        = 0;      // 1 = left, 2 = right
++        uint32_t wink_until = 0;
+     };
+     static State s;
+     static constexpr float kMaxOffsetX = 14.0f;
+@@ -183,14 +187,31 @@ void stackchan::StackChan::animateTrackingEyes(TrackLook look, float gx, float g
+             tx = std::clamp(gx * 1.8f, -1.0f, 1.0f), ty = gy, tau = 0.05f, tsize = -5.0f;
+             break;
+         case TrackLook::Dance: {
++            // Eyes follow the music: size = loudness + beat pulse, dip on the beat, colour drifts with the tempo
++            // and jumps every bar, winks every 8th beat.
+             const auto st = GetHAL().getUsbAvatarStatus();
++            auto follow   = [&](float& v, float target) {  // fast attack, slower release
++                v += (target - v) * (target > v ? 0.5f : 0.12f);
++            };
++            follow(s.loud, st.mic_level / 100.0f);
++            follow(s.bass, st.bands[0] / 100.0f);
++            follow(s.high, st.bands[3] / 100.0f);
+             if (st.beat_seq != s.beat_seen) {
+                 s.beat_seen = st.beat_seq;
+-                s.dance_hue = std::fmod(s.dance_hue + 137.508f, 360.0f);
+                 s.pulse     = 1.0f;
++                if (++s.beat_count % 4 == 0) {
++                    s.dance_hue = std::fmod(s.dance_hue + 137.508f, 360.0f);  // new colour every bar
++                }
++                if (s.beat_count % 8 == 0) {
++                    s.wink_eye   = s.wink_eye == 1 ? 2 : 1;
++                    s.wink_until = now + 160;
++                }
+             }
++            const float bpm = st.bpm > 40.0f ? st.bpm : 110.0f;
++            s.dance_hue     = std::fmod(s.dance_hue + dt * bpm / 60.0f * 12.0f, 360.0f);  // 12 deg per beat
+             s.pulse *= std::exp(-dt / 0.18f);
+-            tx = gx, ty = -0.2f, tau = 0.04f, tsize = 10.0f + 30.0f * s.pulse;
++            tx = gx, ty = -0.25f + 0.35f * s.pulse, tau = 0.04f;
++            tsize = -5.0f + 35.0f * s.loud + 25.0f * s.pulse;
+             break;
+         }
+         default:
+@@ -222,6 +243,14 @@ void stackchan::StackChan::animateTrackingEyes(TrackLook look, float gx, float g
+     } else if (look == TrackLook::Lost) {
+         want = Emotion::Doubt;
+     }
++    if (look == TrackLook::Dance && s.wink_until) {
++        if (now < s.wink_until) {
++            (s.wink_eye == 1 ? le : re).setWeight(10);
++        } else {
++            s.wink_until = 0;
++            set_emotion(Emotion::Happy, true);  // re-open
++        }
++    }
+     if (s.blink_active && now >= s.blink_until) {
+         s.blink_active = false;
+         set_emotion(want, true);  // re-open: re-apply the expression's eyelids
+@@ -258,8 +287,11 @@ void stackchan::StackChan::animateTrackingEyes(TrackLook look, float gx, float g
+                 cl = cr = hsv_hex(188.0f, 0.22f * k, 1.0f);
+                 break;
+             }
+-            case TrackLook::Dance: {  // a new colour on every beat, flashing bright
+-                cl = cr = hsv_hex(s.dance_hue, 0.85f * k, 0.7f + 0.3f * s.pulse);
++            case TrackLook::Dance: {  // hue from the tempo/bars, vivid with treble, bright with bass and beats
++                const float sat = (0.55f + 0.45f * s.high) * k;
++                const float val = std::min(1.0f, 0.55f + 0.3f * s.bass + 0.25f * s.pulse);
++                cl = hsv_hex(s.dance_hue, sat, val);
++                cr = hsv_hex(s.dance_hue + 18.0f * s.pulse, sat, val);  // the beat splits the eyes for a moment
+                 break;
+             }
+             case TrackLook::Lost: {  // amber, flickering
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index da2d7f1..1f6f68e 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -2203,8 +2203,125 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+         _ctrl.aim_pitch        = _aim_pitch;
+     };
+ 
++    // Local change: dance, shared by tracking on and off. The chip/server can force it ("on" lasts until
++    // stopped or until no beat has been heard for 10 s); automatic dancing needs tracking (after a search).
++    const auto link         = GetHAL().getUsbAvatarStatus();
++    const bool beats_recent = link.beat_ms != 0 && GetHAL().millis() - link.beat_ms < 10000;
++    if (_dance_override.load() != -1 && !beats_recent) {
++        _dance_override.store(-1);
++    }
++    auto dance_motion = [&](auto& motion, float curYaw, float curPitch) {
++        // Generative dance: a new move every 8 beats, each beat drives the step, louder = bigger.
++        if (link.beat_seq != _dance_beat_seen) {
++            _dance_beat_seen = link.beat_seq;
++            if (_dance_beats % 8 == 0) {
++                // Move style follows the tempo: slow songs sway and circle, fast ones bob and look around.
++                static constexpr int kSlow[] = {1, 3}, kFast[] = {0, 2, 4};
++                int next = link.bpm > 40.0f && link.bpm < 95.0f    ? kSlow[esp_random() % 2]
++                           : link.bpm >= 130.0f                    ? kFast[esp_random() % 3]
++                                                                   : static_cast<int>(esp_random() % 5);
++                if (next == _dance_pattern) {
++                    next = (next + 1) % 5;
++                }
++                _dance_pattern = next;
++            }
++            _dance_beats++;
++            _dance_dir = -_dance_dir;
++            if (_dance_beats % 2 == 0) {
++                _dance_rand_yaw   = static_cast<float>(static_cast<int>(esp_random() % 801) - 400);
++                _dance_rand_pitch = kNeutralPitch + static_cast<float>(static_cast<int>(esp_random() % 201) - 100);
++            }
++        }
++        const float period = link.bpm > 40.0f ? std::clamp(60.0f / link.bpm, 0.33f, 1.2f) : 0.55f;
++        const float since  = static_cast<float>(GetHAL().millis() - link.beat_ms) * 0.001f;
++        const float ph     = clampf(since / period, 0.0f, 1.0f);  // 0 on the beat, 1 at the next
++        const float hit    = (1.0f - ph) * (1.0f - ph);           // sharp accent right on the beat
++        // Louder music and more bass = bigger moves.
++        const float amp    = std::min(1.0f, 0.4f + 0.35f * link.mic_level / 100.0f + 0.35f * link.bands[0] / 100.0f);
++        float ty = 0.0f, tp = kNeutralPitch;
++        switch (_dance_pattern) {
++            case 0:  // head bob: nod down on every beat
++                tp = kNeutralPitch - 90.0f * amp * hit;
++                break;
++            case 1:  // sway: side to side, one side per beat
++                ty = _dance_dir * 220.0f * amp;
++                break;
++            case 2:  // sway every two beats + bob on each
++                ty = ((_dance_beats / 2) % 2 ? 1.0f : -1.0f) * 260.0f * amp;
++                tp = kNeutralPitch - 60.0f * amp * hit;
++                break;
++            case 3: {  // circle, one turn per 4 beats
++                const float th = 6.2832f * ((_dance_beats % 4) + ph) / 4.0f;
++                ty             = 240.0f * amp * std::cos(th);
++                tp             = kNeutralPitch + 90.0f * amp * std::sin(th);
++                break;
++            }
++            default:  // look around: new random accent every 2 beats
++                ty = _dance_rand_yaw * amp;
++                tp = _dance_rand_pitch;
++                break;
++        }
++        stepPursuitAxis(ty, _cmd_yaw, _vel_yaw, 12.0f, kPursuitDamping, tune.accel_yaw, 1200.0f, kYawMin,
++                        kYawMax, curYaw, dt);
++        stepPursuitAxis(tp, _cmd_pitch, _vel_pitch, 12.0f, kPursuitDamping, tune.accel_pitch, 900.0f,
++                        kPitchMin, kPitchMax, curPitch, dt);
++        _cur_gx = clampf(_vel_yaw / 600.0f, -1.0f, 1.0f);  // eyes lead the move
++        const int out_yaw   = quantizeTenthsWithHysteresis(_cmd_yaw, _vel_yaw, _last_sent_yaw);
++        const int out_pitch = quantizeTenthsWithHysteresis(_cmd_pitch, _vel_pitch, _last_sent_pitch);
++        if (out_yaw != _last_sent_yaw || out_pitch != _last_sent_pitch) {
++            motion.streamAnglesTenths(out_yaw, out_pitch);
++            _last_sent_yaw   = out_yaw;
++            _last_sent_pitch = out_pitch;
++        }
++    };
++
+     // Handle transition back to disabled state cleanly once
+     if (!enabled) {
++        const bool forced = _dance_override.load() == 1 && beats_recent && !_synthetic_active.load();
++        if (forced && stackchan.hasMotion()) {
++            auto& motion     = stackchan.motion();
++            auto motion_lock = motion.scopedLock();
++            if (!_dancing) {
++                _dancing         = true;
++                _dance_beats     = 0;
++                _dance_beat_seen = link.beat_seq;
++                _cmd_yaw         = static_cast<float>(motion.yawServo().getAnimatedAngle());
++                _cmd_pitch       = static_cast<float>(motion.pitchServo().getAnimatedAngle());
++                _vel_yaw = _vel_pitch = 0.0f;
++                _last_sent_yaw = _last_sent_pitch = -99999;
++                motion.setAutoAngleSyncEnabled(false);
++                motion.setAutoTorqueReleaseEnabled(false);
++                mclog::tagInfo(kTag, "DANCE start (tracking off)");
++            }
++            _dancing_flag.store(true);
++            const float cy = static_cast<float>(motion.yawServo().getAnimatedAngle());
++            const float cp = static_cast<float>(motion.pitchServo().getAnimatedAngle());
++            if (static_cast<int32_t>(GetHAL().millis() - _pause_until_ms.load()) >= 0) {  // manual moves win
++                dance_motion(motion, cy, cp);
++            }
++            stackchan.animateTrackingEyes(StackChan::TrackLook::Dance, _cur_gx, 0.0f,
++                                          {tune.eye_color, tune.eye_sat, tune.eye_leds != 0});
++            publish_ctrl(cy * 0.1f, cp * 0.1f, 7);
++            return;
++        }
++        if (_dancing) {
++            // Dance over while tracking is off: hand the servos back and go home gently.
++            _dancing = false;
++            _dancing_flag.store(false);
++            if (stackchan.hasMotion()) {
++                auto& motion     = stackchan.motion();
++                auto motion_lock = motion.scopedLock();
++                motion.setAutoAngleSyncEnabled(true);
++                motion.setAutoTorqueReleaseEnabled(true);
++                motion.yawServo().moveWithSpringParams(static_cast<int>(kNeutralYaw), kNeutralStiffness, kNeutralDamping);
++                motion.pitchServo().moveWithSpringParams(static_cast<int>(kNeutralPitch), kNeutralStiffness,
++                                                         kNeutralDamping);
++            }
++            stackchan.animateTrackingEyes(StackChan::TrackLook::Off, 0.0f, 0.0f,
++                                          {tune.eye_color, tune.eye_sat, tune.eye_leds != 0});
++            mclog::tagInfo(kTag, "DANCE stop (tracking off)");
++        }
++        _dancing_flag.store(false);
+         _had_active_face    = false;
+         _has_target         = false;
+         _target_vel_yaw     = 0.0f;
+@@ -2382,14 +2499,10 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+         }
+     }
+ 
+-    // Local change: dance. After a sweep found nobody, steady beats on the mic make the head dance.
+-    const auto link = GetHAL().getUsbAvatarStatus();
+-    // The chip/server can force it (dance now / not now); a manual stop lasts until the music stops.
+-    if (!link.music && _dance_override.load() != -1) {
+-        _dance_override.store(-1);
+-    }
++    // Local change: dance. After a sweep found nobody, steady beats on the mic make the head dance; the
++    // chip/server can force it (see dance_motion above).
+     const int dance_ovr   = _dance_override.load();
+-    const bool forced     = dance_ovr == 1 && link.music && !is_synth;
++    const bool forced     = dance_ovr == 1 && beats_recent && !is_synth;
+     const bool want_dance = forced || (dance_ovr == -1 && tune.dance && !is_synth && !face_fresh && !face_coast &&
+                                        !face_hold && _sweep_idx < 0 && _swept_since_face && link.music);
+     _dancing_flag.store(want_dance);
+@@ -2911,60 +3024,7 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+                     _last_sent_pitch = out_pitch;
+                 }
+             } else if (_dancing) {
+-                // Generative dance: a new move every 8 beats, each beat drives the step, louder = bigger.
+-                if (link.beat_seq != _dance_beat_seen) {
+-                    _dance_beat_seen = link.beat_seq;
+-                    if (_dance_beats % 8 == 0) {
+-                        int next = static_cast<int>(esp_random() % 5);
+-                        _dance_pattern = (next == _dance_pattern) ? (next + 1) % 5 : next;
+-                    }
+-                    _dance_beats++;
+-                    _dance_dir = -_dance_dir;
+-                    if (_dance_beats % 2 == 0) {
+-                        _dance_rand_yaw   = static_cast<float>(static_cast<int>(esp_random() % 801) - 400);
+-                        _dance_rand_pitch = kNeutralPitch + static_cast<float>(static_cast<int>(esp_random() % 201) - 100);
+-                    }
+-                }
+-                const float period = link.bpm > 40.0f ? std::clamp(60.0f / link.bpm, 0.33f, 1.2f) : 0.55f;
+-                const float since  = static_cast<float>(GetHAL().millis() - link.beat_ms) * 0.001f;
+-                const float ph     = clampf(since / period, 0.0f, 1.0f);  // 0 on the beat, 1 at the next
+-                const float hit    = (1.0f - ph) * (1.0f - ph);           // sharp accent right on the beat
+-                const float amp    = 0.5f + 0.5f * link.mic_level / 100.0f;  // louder music = bigger moves
+-                float ty = 0.0f, tp = kNeutralPitch;
+-                switch (_dance_pattern) {
+-                    case 0:  // head bob: nod down on every beat
+-                        tp = kNeutralPitch - 90.0f * amp * hit;
+-                        break;
+-                    case 1:  // sway: side to side, one side per beat
+-                        ty = _dance_dir * 220.0f * amp;
+-                        break;
+-                    case 2:  // sway every two beats + bob on each
+-                        ty = ((_dance_beats / 2) % 2 ? 1.0f : -1.0f) * 260.0f * amp;
+-                        tp = kNeutralPitch - 60.0f * amp * hit;
+-                        break;
+-                    case 3: {  // circle, one turn per 4 beats
+-                        const float th = 6.2832f * ((_dance_beats % 4) + ph) / 4.0f;
+-                        ty             = 240.0f * amp * std::cos(th);
+-                        tp             = kNeutralPitch + 90.0f * amp * std::sin(th);
+-                        break;
+-                    }
+-                    default:  // look around: new random accent every 2 beats
+-                        ty = _dance_rand_yaw * amp;
+-                        tp = _dance_rand_pitch;
+-                        break;
+-                }
+-                stepPursuitAxis(ty, _cmd_yaw, _vel_yaw, 12.0f, kPursuitDamping, tune.accel_yaw, 1200.0f, kYawMin,
+-                                kYawMax, static_cast<float>(cur_yaw_tenths), dt);
+-                stepPursuitAxis(tp, _cmd_pitch, _vel_pitch, 12.0f, kPursuitDamping, tune.accel_pitch, 900.0f,
+-                                kPitchMin, kPitchMax, static_cast<float>(cur_pitch_tenths), dt);
+-                _cur_gx = clampf(_vel_yaw / 600.0f, -1.0f, 1.0f);  // eyes lead the move
+-                const int out_yaw   = quantizeTenthsWithHysteresis(_cmd_yaw, _vel_yaw, _last_sent_yaw);
+-                const int out_pitch = quantizeTenthsWithHysteresis(_cmd_pitch, _vel_pitch, _last_sent_pitch);
+-                if (out_yaw != _last_sent_yaw || out_pitch != _last_sent_pitch) {
+-                    motion.streamAnglesTenths(out_yaw, out_pitch);
+-                    _last_sent_yaw   = out_yaw;
+-                    _last_sent_pitch = out_pitch;
+-                }
++                dance_motion(motion, static_cast<float>(cur_yaw_tenths), static_cast<float>(cur_pitch_tenths));
+             } else if (_sweep_idx >= 0) {
+                 // Cylindrical raster: yaw across the range at pitch 30, 55 and 15 deg, then home.
+                 static constexpr float kSweep[][2] = {{-1150.0f, 300.0f}, {1150.0f, 300.0f}, {1150.0f, 550.0f},
+-- 
+2.50.1 (Apple Git-155)
+

@@ -284,6 +284,9 @@ class Robot:
         except ValueError:
             log.debug("bad FaceTrack payload: %r", payload[:80])
             return
+        if d.get("t") == "a":  # what the robot hears while tracking is off
+            self.events.publish({"event": "hear", "time": time.time(), "au": d.get("au"), "ph": d.get("ph")})
+            return
         if d.get("t") == "s":
             prev = self.state.track or {}
             if d.get("on") != prev.get("on"):
