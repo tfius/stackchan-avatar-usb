@@ -345,13 +345,15 @@ class Robot:
     async def home(self, speed: int = 400) -> dict:
         return await self.move(0, 450, speed)
 
-    async def track(self, enabled: bool | None = None, tune: dict | None = None) -> bool:
+    async def track(self, enabled: bool | None = None, tune: dict | None = None, dance: str | None = None) -> bool:
         """Turn on-device face tracking on/off and/or change its live tuning (see firmware FaceTracker::Tuning)."""
         obj: dict = {}
         if enabled is not None:
             obj["enabled"] = bool(enabled)
         if tune:
             obj["tune"] = tune
+        if dance in ("on", "off", "auto"):
+            obj["dance"] = dance  # dance now / stop until the music ends / automatic
         return await self.send_json(DataType.FaceTrackCtl, obj)
 
     async def avatar(self, obj: dict) -> bool:

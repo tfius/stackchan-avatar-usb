@@ -1,0 +1,208 @@
+From 301290768bf41279302ab169eb67c4ee14352bed Mon Sep 17 00:00:00 2001
+From: tfius <tadej.fius@gmail.com>
+Date: Mon, 14 Dec 2026 19:19:58 +0800
+Subject: [PATCH 7/7] AVATAR.USB: dance chip (start/stop dancing when music is
+ heard), dance override from the server
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ firmware/main/apps/app_avatar/app_avatar.cpp  | 37 ++++++++++++++++++-
+ firmware/main/apps/app_avatar/app_avatar.h    |  3 ++
+ firmware/main/hal/hal_ws_avatar.cpp           |  7 +++-
+ .../main/stackchan/tracking/face_tracker.cpp  | 19 ++++++++--
+ .../main/stackchan/tracking/face_tracker.h    | 19 ++++++++++
+ 5 files changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/firmware/main/apps/app_avatar/app_avatar.cpp b/firmware/main/apps/app_avatar/app_avatar.cpp
+index d28517c..7080754 100644
+--- a/firmware/main/apps/app_avatar/app_avatar.cpp
++++ b/firmware/main/apps/app_avatar/app_avatar.cpp
+@@ -316,7 +316,7 @@ void AppAvatar::onClose()
+         }
+         delete_photo();
+         GetHAL().setMicListen(false);
+-        for (auto** dot : {&_cam_dot, &_mic_dot}) {
++        for (auto** dot : {&_cam_dot, &_mic_dot, &_dance_button}) {
+             if (*dot) {
+                 lv_obj_delete(*dot);
+                 *dot = nullptr;
+@@ -362,6 +362,25 @@ void AppAvatar::create_track_toggle()
+     lv_obj_center(_track_label);
+     update_track_toggle();
+ 
++    // Dance chip: appears above the track pill while music is heard.
++    _dance_button = lv_button_create(lv_screen_active());
++    lv_obj_set_size(_dance_button, 84, 30);
++    lv_obj_align(_dance_button, LV_ALIGN_BOTTOM_LEFT, 8, -46);
++    lv_obj_set_style_radius(_dance_button, 15, 0);
++    lv_obj_set_style_shadow_width(_dance_button, 0, 0);
++    lv_obj_set_style_bg_color(_dance_button, lv_color_hex(0xB066FF), 0);
++    lv_obj_add_flag(_dance_button, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(
++        _dance_button,
++        [](lv_event_t*) {
++            auto& tracker = tracking::FaceTracker::getInstance();
++            tracker.setDanceOverride(tracker.isDancing() ? 0 : 1);
++        },
++        LV_EVENT_CLICKED, nullptr);
++    _dance_label = lv_label_create(_dance_button);
++    lv_obj_set_style_text_color(_dance_label, lv_color_white(), 0);
++    lv_obj_center(_dance_label);
++
+     // Live indicators, bottom right: red = camera streaming, cyan = microphone streaming (pulses with sound).
+     auto make_dot = [](uint32_t color, int x) {
+         lv_obj_t* dot = lv_obj_create(lv_screen_active());
+@@ -589,6 +608,22 @@ void AppAvatar::update_link_face()
+ 
+     update_lock_photo();
+ 
++    // Dance chip: shown while music is heard (or while dancing); label follows the state.
++    if (_dance_button) {
++        auto& tracker  = tracking::FaceTracker::getInstance();
++        const int show = !tracking ? 0 : tracker.isDancing() ? 2 : st.music ? 1 : 0;
++        if (show != _dance_shown) {
++            _dance_shown = show;
++            if (show == 0) {
++                lv_obj_add_flag(_dance_button, LV_OBJ_FLAG_HIDDEN);
++            } else {
++                lv_obj_remove_flag(_dance_button, LV_OBJ_FLAG_HIDDEN);
++                lv_label_set_text(_dance_label, show == 2 ? LV_SYMBOL_AUDIO " stop" : LV_SYMBOL_AUDIO " dance");
++                lv_obj_set_style_bg_color(_dance_button, lv_color_hex(show == 2 ? 0xFF4F8B : 0xB066FF), 0);
++            }
++        }
++    }
++
+     if (_cam_dot) {
+         if (st.camera != !lv_obj_has_flag(_cam_dot, LV_OBJ_FLAG_HIDDEN)) {
+             if (st.camera) lv_obj_remove_flag(_cam_dot, LV_OBJ_FLAG_HIDDEN);
+diff --git a/firmware/main/apps/app_avatar/app_avatar.h b/firmware/main/apps/app_avatar/app_avatar.h
+index 75763e1..7a4e447 100644
+--- a/firmware/main/apps/app_avatar/app_avatar.h
++++ b/firmware/main/apps/app_avatar/app_avatar.h
+@@ -55,6 +55,9 @@ private:
+     void update_track_toggle();
+ 
+     // Local change: face shows the USB link's activity (lip sync, sleepy without the Mac, live dots)
++    lv_obj_t* _dance_button = nullptr;  // pops up when music is heard: start/stop dancing
++    lv_obj_t* _dance_label  = nullptr;
++    int _dance_shown        = -1;
+     lv_obj_t* _cam_dot   = nullptr;
+     lv_obj_t* _mic_dot   = nullptr;
+     float _mouth_level   = 0.0f;
+diff --git a/firmware/main/hal/hal_ws_avatar.cpp b/firmware/main/hal/hal_ws_avatar.cpp
+index ebcbded..4cc5ee9 100644
+--- a/firmware/main/hal/hal_ws_avatar.cpp
++++ b/firmware/main/hal/hal_ws_avatar.cpp
+@@ -688,6 +688,10 @@ public:
+         if (doc["enabled"].is<bool>()) {
+             tracker.setEnabled(doc["enabled"].as<bool>());
+         }
++        if (doc["dance"].is<const char*>()) {  // "on" | "off" | "auto"
++            const std::string d = doc["dance"].as<const char*>();
++            tracker.setDanceOverride(d == "on" ? 1 : d == "off" ? 0 : -1);
++        }
+         auto tune = doc["tune"];
+         if (tune.is<ArduinoJson::JsonObjectConst>()) {
+             auto t        = tracker.getTuning();
+@@ -791,7 +795,7 @@ public:
+             buf, sizeof(buf),
+             "{\"t\":\"s\",\"on\":%d,\"fps\":%.1f,\"inf\":%.1f,\"cap\":%.1f,\"loop\":%.1f,\"fast\":%.0f,"
+             "\"lost\":%u,\"hz\":%.1f,\"dtmax\":%.0f,\"cpu\":[%.0f,%.0f],\"trk\":%.0f,\"main\":%.0f,"
+-            "\"st\":[%.1f,%.1f,%.1f,%.1f],\"cam\":%.1f,\"top\":\"%s\",\"vid\":[%.1f,%.1f,%.1f,%.1f],\"music\":%d,\"bpm\":%.0f,"
++            "\"st\":[%.1f,%.1f,%.1f,%.1f],\"cam\":%.1f,\"top\":\"%s\",\"vid\":[%.1f,%.1f,%.1f,%.1f],\"music\":%d,\"bpm\":%.0f,\"dancing\":%d,\"dance_ovr\":%d,"
+             "\"psram\":%u,\"sram\":%u,\"tune\":{\"omega_yaw\":%.2f,\"omega_pitch\":%.2f,\"accel_yaw\":%.0f,"
+             "\"accel_pitch\":%.0f,\"rate_yaw\":%.0f,\"rate_pitch\":%.0f,\"lead_gain\":%.2f,\"lead_max_s\":%.2f,"
+             "\"lookahead_s\":%.3f,\"lookahead_max\":%.0f,\"fast_path_min\":%.2f,\"fresh_timeout_s\":%.2f,"
+@@ -803,6 +807,7 @@ public:
+             t.enabled ? 1 : 0, t.fps, t.infer_ms, t.cap_ms, t.loop_ms, t.fast_pct, (unsigned)t.lost_count,
+             t.loop_50hz_hz, t.ctrl_max_dt_ms, cpu0, cpu1, trk, main_task, t.st_luma, t.st_conv, t.st_msr, t.st_mnp,
+             t.cam_ms, _cpu_top, _v_ms[0], _v_ms[1], _v_ms[2], _v_kb, _st_music.load() ? 1 : 0, _st_bpm.load(),
++            tracker.isDancing() ? 1 : 0, tracker.danceOverride(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             tn.omega_yaw, tn.omega_pitch, tn.accel_yaw, tn.accel_pitch, tn.rate_yaw, tn.rate_pitch, tn.lead_gain,
+             tn.lead_max_s, tn.lookahead_s, tn.lookahead_max, tn.fast_path_min, tn.fresh_timeout_s, tn.coast_end_s,
+diff --git a/firmware/main/stackchan/tracking/face_tracker.cpp b/firmware/main/stackchan/tracking/face_tracker.cpp
+index e6c873b..da2d7f1 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.cpp
++++ b/firmware/main/stackchan/tracking/face_tracker.cpp
+@@ -2384,9 +2384,20 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+ 
+     // Local change: dance. After a sweep found nobody, steady beats on the mic make the head dance.
+     const auto link = GetHAL().getUsbAvatarStatus();
+-    const bool want_dance = tune.dance && !is_synth && !face_fresh && !face_coast && !face_hold &&
+-                            _sweep_idx < 0 && _swept_since_face && link.music;
++    // The chip/server can force it (dance now / not now); a manual stop lasts until the music stops.
++    if (!link.music && _dance_override.load() != -1) {
++        _dance_override.store(-1);
++    }
++    const int dance_ovr   = _dance_override.load();
++    const bool forced     = dance_ovr == 1 && link.music && !is_synth;
++    const bool want_dance = forced || (dance_ovr == -1 && tune.dance && !is_synth && !face_fresh && !face_coast &&
++                                       !face_hold && _sweep_idx < 0 && _swept_since_face && link.music);
++    _dancing_flag.store(want_dance);
+     if (want_dance && !_dancing) {
++        _sweep_idx        = -1;
++        _attend           = false;
++        _recall_idx       = -1;
++        _neck_anchored    = false;
+         _dancing          = true;
+         _returned_neutral = false;
+         _dance_beats      = 0;
+@@ -2605,7 +2616,7 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+                 }
+             }
+ 
+-            if (face_fresh) {
++            if (face_fresh && !_dancing) {
+                 if (_returned_neutral) {
+                     _cmd_yaw            = static_cast<float>(cur_yaw_tenths);
+                     _cmd_pitch          = static_cast<float>(cur_pitch_tenths);
+@@ -3071,6 +3082,8 @@ void FaceTracker::update50Hz(StackChan& stackchan, bool allowServoWrite)
+     uint8_t phase             = 1;  // SEARCHING
+     if (!allowServoWrite || !pause_expired || motion_locked) {
+         phase = 5;                  // PAUSED
++    } else if (_dancing) {
++        phase = 7;                  // DANCE (local change; may be forced while a face is visible)
+     } else if (face_fresh) {
+         phase = 2;                  // LOCKED
+     } else if (face_coast) {
+diff --git a/firmware/main/stackchan/tracking/face_tracker.h b/firmware/main/stackchan/tracking/face_tracker.h
+index 620ec30..127730d 100644
+--- a/firmware/main/stackchan/tracking/face_tracker.h
++++ b/firmware/main/stackchan/tracking/face_tracker.h
+@@ -102,6 +102,23 @@ public:
+         int yield_ms          = 10;       // sleep after a frame when the camera did not block
+     };
+     void setTuning(const Tuning& tuning);
++
++    /**
++     * @brief Local change: dance override from the on-screen chip / server. -1 = automatic (after a fruitless
++     *        search), 1 = dance now while music plays, 0 = don't dance until the music stops.
++     */
++    void setDanceOverride(int mode)
++    {
++        _dance_override.store(mode);
++    }
++    int danceOverride() const
++    {
++        return _dance_override.load();
++    }
++    bool isDancing() const
++    {
++        return _dancing_flag.load();
++    }
+     Tuning getTuning() const;
+ 
+     /**
+@@ -362,6 +379,8 @@ private:
+     void learnSpot(float yaw, float pitch, int64_t nowUs);
+     float spotScore(const FaceSpot& s, int64_t nowUs) const;
+     bool _dancing          = false;  // local change: generative dance to mic beats
++    std::atomic<int> _dance_override{-1};
++    std::atomic<bool> _dancing_flag{false};
+     int _dance_pattern     = 0;
+     uint32_t _dance_beat_seen = 0;
+     uint32_t _dance_beats  = 0;
+-- 
+2.50.1 (Apple Git-155)
+

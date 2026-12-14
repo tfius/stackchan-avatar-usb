@@ -94,6 +94,8 @@
         <span><i style="background:#facc15"></i>face velocity (0.3 s)</span>
         <span><i style="background:#60a5fa"></i>face estimate → predicted aim</span>
         <span><i style="background:#f472b6"></i>head now → aim</span>
+        <span><i style="background:#a78bfa"></i>remembered face spots</span>
+        <span><i style="background:#fb923c"></i>motion</span>
       </div>
     </div>
   </section>
@@ -142,6 +144,7 @@
       <div class="row">
         <button id="btnTrack" title="On-device face tracking (AVATAR.USB)">Tracking</button>
         <button id="btnOverlay" class="active" title="Draw the face box and motion vectors on the video">Overlay</button>
+        <button id="btnDance" hidden title="Music detected: dance now / stop">Dance</button>
       </div>
       <label>Look-ahead <span id="laV">80 ms</span></label>
       <input id="lookahead" type="range" min="0" max="300" step="10" value="80" title="Aim where the face will be this far ahead">
@@ -250,6 +253,9 @@ let lastFace = null, lastFaceAt = 0, overlayOn = true;
 function applyTrack(t) {
   if (!t) return;
   $("btnTrack").classList.toggle("active", !!t.on);
+  $("btnDance").hidden = !(t.on && (t.music || t.dancing));
+  $("btnDance").textContent = t.dancing ? "Stop dance" : `Dance${t.bpm ? " (" + t.bpm.toFixed(0) + " bpm)" : ""}`;
+  $("btnDance").classList.toggle("active", !!t.dancing);
   if (t.tune && document.activeElement !== $("lookahead")) {
     $("lookahead").value = Math.round(t.tune.lookahead_s * 1000); $("laV").textContent = `${$("lookahead").value} ms`;
   }
@@ -259,6 +265,7 @@ function applyTrack(t) {
       `CPU core0 ${t.cpu[0].toFixed(0)}% core1 ${t.cpu[1].toFixed(0)}% · tracker ${t.trk.toFixed(0)}% · main ${t.main.toFixed(0)}%` +
       (t.st ? `\nstages ms: luma ${t.st[0].toFixed(1)} · convert ${t.st[1].toFixed(1)} · search ${t.st[2].toFixed(1)} · refine ${t.st[3].toFixed(1)} · camera period ${t.cam ? t.cam.toFixed(0) : "?"} ms` : "") +
       (t.top ? `\ntop tasks: ${t.top}` : "") +
+      (t.music !== undefined ? `\nmusic: ${t.music ? "yes, " + t.bpm.toFixed(0) + " bpm" : "no"}` : "") +
       (t.tune ? `\ncontroller: ${t.tune.ctrl ? "kalman" : "original"}` : "")
     : "tracking off";
 }
@@ -303,7 +310,21 @@ function drawOverlay() {
     arrow(g, tx, ty, ax, ay, "#60a5fa", 3);
     g.fillStyle = "#f472b6"; g.beginPath(); g.arc(ax, ay, 6, 0, 7); g.fill();
   }
-  const phase = ["off", "searching", "locked", "coasting", "holding", "paused"][f.ph] || "";
+  // Remembered face spots (head angles where faces were found), drawn relative to where the head points now.
+  const spots = (state.track && state.track.spots) || [];
+  for (const [sy, sp, sc] of spots) {
+    const [px, py] = ang(sy, sp);
+    if (px < -20 || px > c.width + 20 || py < -20 || py > c.height + 20) continue;
+    g.strokeStyle = "rgba(167,139,250,.9)"; g.lineWidth = 2;
+    g.beginPath(); g.arc(px, py, 6 + Math.min(14, sc * 2), 0, 7); g.stroke();
+  }
+  // Motion the robot noticed while no face was visible.
+  if (f.mo) {
+    const mx = (f.mo[0] + 0.5) * c.width, my = (f.mo[1] + 0.5) * c.height;
+    g.strokeStyle = "#fb923c"; g.lineWidth = 3;
+    g.beginPath(); g.arc(mx, my, 12 + Math.min(40, f.mo[2]), 0, 7); g.stroke();
+  }
+  const phase = ["off", "searching", "locked", "coasting", "holding", "paused", "sweeping", "dancing", "looking at motion", "checking known spots"][f.ph] || "";
   g.fillStyle = "rgba(0,0,0,.55)"; g.fillRect(8, 8, g.measureText(phase).width + 16, 32);
   g.fillStyle = "#fff"; g.textBaseline = "top"; g.fillText(phase, 16, 12);
 }
@@ -375,6 +396,7 @@ $("vol").oninput = () => { if (!muted && gain) gain.gain.value = +$("vol").value
 $("bar").onclick = (e) => e.stopPropagation();   // controls must not aim the head
 $("btnSnap").onclick = () => window.open("/api/frame.jpg", "_blank");
 $("btnTrack").onclick = () => send({ cmd: "track", enabled: !(state.track && state.track.on) });
+$("btnDance").onclick = () => send({ cmd: "track", dance: state.track && state.track.dancing ? "off" : "on" });
 $("btnOverlay").onclick = () => { overlayOn = !overlayOn; $("btnOverlay").classList.toggle("active", overlayOn); drawOverlay(); };
 let laTimer;
 $("lookahead").oninput = () => {

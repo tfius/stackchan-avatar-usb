@@ -175,10 +175,10 @@ async def api_usb(request):
 
 
 async def api_track(request):
-    """{"enabled": true|false?, "tune": {"lookahead_s": 0.12, ...}?} - on-device face tracking."""
+    """{"enabled"?, "tune"?: {...}, "dance"?: "on"|"off"|"auto"} - on-device face tracking."""
     d = await body(request)
     enabled = as_bool(d["enabled"]) if "enabled" in d else None
-    ok = await robot_of(request).track(enabled, d.get("tune"))
+    ok = await robot_of(request).track(enabled, d.get("tune"), d.get("dance"))
     s = robot_of(request).state
     return web.json_response({"sent": ok, "track": s.track, "face": s.face})
 
@@ -310,7 +310,7 @@ async def ui_ws(request):
                 elif cmd == "link":
                     await robot.prefer(str(d.get("prefer", "auto")))
                 elif cmd == "track":
-                    await robot.track(d.get("enabled"), d.get("tune"))
+                    await robot.track(d.get("enabled"), d.get("tune"), d.get("dance"))
                 elif cmd == "stream":
                     await robot.set_stream(d.get("fps"), d.get("quality"), d.get("half"))
                 elif cmd == "speak":

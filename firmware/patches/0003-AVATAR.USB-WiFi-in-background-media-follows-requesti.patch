@@ -1,7 +1,7 @@
 From 139c72231d02d91c5f2be4a60185d20080677bb3 Mon Sep 17 00:00:00 2001
 From: tfius <tadej.fius@gmail.com>
 Date: Sun, 13 Dec 2026 19:22:47 +0800
-Subject: [PATCH 3/5] AVATAR.USB: WiFi in background, media follows requesting
+Subject: [PATCH 3/7] AVATAR.USB: WiFi in background, media follows requesting
  link, StreamConfig (fps/quality)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

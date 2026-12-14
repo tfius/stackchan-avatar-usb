@@ -31,16 +31,29 @@ your Mac. No cloud, no app, no WiFi needed.
   | Speaking | — | **lip sync** to the audio level |
   | No Mac connected | sleepy | slow breathing; wakes up happy when the Mac connects |
 
+  When it zeroes in, it also shows a little photo of your face on screen for a few seconds.
+
   Blinks run in every state. On every lock the eye colour moves on by the golden angle and rolls a random
   pattern (slow drift, two-tone breathing, slow rainbow, or odd eyes), so it is never the same twice. The body
   LEDs mirror the eye colour. Red/cyan dots show when the camera / microphone are streaming to the Mac.
+- **Looking for people** when nobody is in view, in this order:
+  1. *Motion* — it glances toward anything that moves (frame differencing while the head is still).
+  2. *Memory* — it revisits the spots where it has found faces before (learned while zeroed in, saved across
+     reboots, frequent and recent spots first).
+  3. *Sweep* — a slow scan over the whole ±115° yaw range at three heights, repeated every 5 minutes.
+- **Dancing to music** — the microphone listens for beats on the robot. When nobody was found and music plays,
+  it dances: a new move every 8 beats (bob, sway, circles, look-arounds), eyes changing colour on every beat,
+  mouth popping on the beat. A **♪ dance** chip pops up on screen whenever music is heard — tap to dance right
+  away or to stop.
 - **Camera, microphone and speaker over USB**; the home button hides itself (swipe up from the bottom edge).
 
 **On the Mac (`server/`)**
 - Browser UI: live video with the face box, landmarks and motion vectors drawn on top, head pad and sliders,
   click-to-look, mic monitor, text-to-speech, tracking toggle and look-ahead, live tracker statistics.
 - REST API, MJPEG stream, WAV recording and server-sent events for scripts and local AI models.
-- Live tuning of the tracker (controller gains, camera exposure, eye colours, …) without reflashing.
+- Live tuning of the tracker (controller gains, camera exposure, eye colours, search, dance …) without reflashing.
+- The video overlay also shows remembered face spots (purple), motion (orange), the phase (searching, locked,
+  checking known spots, looking at motion, sweeping, dancing) and the detected music tempo.
 
 ## Requirements
 
@@ -110,6 +123,7 @@ cd server
 ../.venv/bin/python ctl.py say "hello"            # text bubble
 ../.venv/bin/python ctl.py track on               # on | off | status
 ../.venv/bin/python ctl.py track tune adapt_boost=1.6 eye_sat=0.6
+../.venv/bin/python ctl.py track dance on         # on | off | auto (only while music is heard)
 ../.venv/bin/python ctl.py events                 # live JSON events (faces, stats, ...)
 ```
 
@@ -128,7 +142,7 @@ cd server
 | POST | `/api/speak` | `{text, voice?}` | text-to-speech on the robot speaker |
 | POST | `/api/play` | audio file body | play WAV/MP3/AIFF/M4A on the robot |
 | POST | `/api/avatar` | `{leftEye?, rightEye?, mouth?}` | raw face control |
-| POST | `/api/track` | `{enabled?, tune?}` | face tracking on/off and live tuning |
+| POST | `/api/track` | `{enabled?, tune?, dance?}` | face tracking on/off, live tuning, `dance`: `on`/`off`/`auto` |
 | POST | `/api/link` | `{prefer}` | `auto` / `usb` / `wifi` |
 | POST | `/api/usb` | `{release}` | free the USB port (for flashing) / take it back |
 | GET | `/api/frame.jpg` | | latest frame |
@@ -155,7 +169,12 @@ Set with `ctl.py track tune key=value …` or `POST /api/track {"tune": {...}}`;
 | `accel_yaw` / `accel_pitch` | 3600 / 2400 | acceleration limit (0.1°/s²) |
 | `rate_yaw` / `rate_pitch` | 1600 / 1050 | speed limit (0.1°/s) |
 | `cap_lag_ms` | 25 | frame → exposure time offset used for head-motion compensation |
-| `mnp_half` | 0 | 1 = run the face refinement on the 160×120 image (faster) |
+| `mnp_half` | 1 | run the face refinement on the 160×120 image (faster, same quality); 0 = 320×240 |
+| `lock_photo` | 1 | show a face photo on screen when it zeroes in |
+| `attend` / `motion_thresh` | 1 / 18 | glance toward motion while no face is visible / per-cell change that counts as motion |
+| `recall_after_s` | 4 | no face this long → revisit remembered face spots (0 = off) |
+| `sweep_after_s` / `sweep_every_s` / `sweep_rate` | 15 / 300 / 400 | then sweep the whole range, repeat interval, speed (0.1°/s) |
+| `dance` | 1 | dance to music after a search found nobody (0 = off; the chip still works) |
 | `exp_level` | -1 | camera max auto-exposure level 0..3 (lower = faster, sharper, darker); -1 = driver default |
 | `vision_core` / `vision_prio` | 1 / 1 | where the detector runs |
 | `eye_color` / `eye_sat` / `eye_leds` | 1 / 1.0 / 1 | generative eye colours, how colourful, mirror on body LEDs |
@@ -189,6 +208,8 @@ WiFi the same `[type][len][payload]` travels in WebSocket messages. Types are in
   the page. The server re-requests the stream when the robot comes back after a restart.
 - **`flash.sh`: "No serial data received"** — the robot's USB is stuck; restart the robot and run it again.
 - **Robot shows a sleepy face** — it does not hear the Mac: is the server running and the cable a data cable?
+- **USB goes silent / flashing fails after the robot sat in the launcher** — upstream power saving puts it to
+  sleep after 5 minutes there, which drops USB. Tap the screen or restart it. Inside AVATAR.USB it stays awake.
 - **Head hunts or drifts** — `ctl.py track tune ctrl=0 adapt_boost=1.0` restores the original controller.
 
 ## Credits

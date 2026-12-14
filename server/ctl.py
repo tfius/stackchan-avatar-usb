@@ -42,7 +42,7 @@ def main():
     sub.add_parser("play").add_argument("file")
     sub.add_parser("usb").add_argument("action", choices=["release", "take"])
     p = sub.add_parser("track", help="face tracking: track on|off|status, or track tune key=value ...")
-    p.add_argument("action", choices=["on", "off", "status", "tune"]); p.add_argument("params", nargs="*")
+    p.add_argument("action", choices=["on", "off", "status", "tune", "dance"]); p.add_argument("params", nargs="*")
     a = ap.parse_args()
 
     if a.cmd == "status":
@@ -73,6 +73,8 @@ def main():
     elif a.cmd == "track":
         if a.action == "status":
             s = call("/api/status"); print(json.dumps({"track": s.get("track"), "face": s.get("face")}, indent=2))
+        elif a.action == "dance":
+            print(call("/api/track", {"dance": (a.params or ["on"])[0]}))
         elif a.action == "tune":
             tune = {k: float(v) if "." in v else int(v) for k, v in (p.split("=", 1) for p in a.params)}
             print(call("/api/track", {"tune": tune}))
